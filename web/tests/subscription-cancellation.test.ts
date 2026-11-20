@@ -1,6 +1,7 @@
+import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { describe, expect, test } from "vitest";
-import { assertPaystackManageLink, isCancellableSubscription } from "../api/_paystack.mjs";
+import { beforeEach, describe, expect, test, vi } from "vitest";
+import { assertPaystackManageLink, ingestWebhook, isCancellableSubscription } from "../api/_paystack.mjs";
 
 const NOW = Date.parse("2026-05-01T00:00:00.000Z");
 
@@ -11,7 +12,7 @@ function subscription(overrides: Record<string, unknown> = {}): Record<string, u
     status: "active",
     provider: "paystack",
     provider_subscription_id: "SUB_test_code",
-    current_period_end: "2026-06-01T00:00:00.000Z",
+    current_period_end: "2099-06-01T00:00:00.000Z",
     cancel_at_period_end: false,
     ...overrides,
   };
@@ -80,35 +81,346 @@ describe("assertPaystackManageLink", () => {
     }
   });
 
+  test("rejects credentials and non-standard ports on an otherwise valid host", () => {
+    expect(() => assertPaystackManageLink("https://user:secret@paystack.com/manage/abc")).toThrow();
+    expect(() => assertPaystackManageLink("https://paystack.com:8443/manage/abc")).toThrow();
+    expect(assertPaystackManageLink("https://paystack.com:443/manage/abc")).toContain("paystack.com/manage/abc");
+  });
+
   test("rejects a missing provider link", () => {
     expect(() => assertPaystackManageLink(undefined)).toThrow(/management link/i);
   });
 });
+
+/* ------------------------------------------------------------------ */
+/* POST /api/paystack/subscription/manage-link                         */
+/* ------------------------------------------------------------------ */
+
+const db = vi.hoisted(() => ({
+  rows: [] as Array<Record<string, unknown>>,
+  user: { id: "user-a" } as { id: string },
+  authError: null as Error | null,
+  provider: null as unknown,
+  providerError: null as Error | null,
+  providerCalls: 0,
+  queries: [] as Array<{ table: string; filters: Record<string, unknown> }>,
+}));
+
+vi.mock("../api/_paystack.mjs", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../api/_paystack.mjs")>();
+  return {
+    ...original,
+    adminClient: () => ({
+      from(table: string) {
+        const filters: Record<string, unknown> = {};
+        db.queries.push({ table, filters });
+        const chain = {
+          select: () => chain,
+          eq: (column: string, value: unknown) => {
+            filters[column] = value;
+            return chain;
+          },
+          in: (column: string, values: unknown[]) => {
+            filters[column] = values;
+            return chain;
+          },
+          order: () => chain,
+          limit: () => chain,
+          maybeSingle: async () => ({
+            data: db.rows.find((row) => Object.entries(filters).every(([key, value]) => (Array.isArray(value) ? value.includes(row[key]) : row[key] === value))) ?? null,
+            error: null,
+          }),
+        };
+        return chain;
+      },
+    }),
+    authenticatedUser: async () => {
+      if (db.authError !== null) throw db.authError;
+      return db.user;
+    },
+    paystackRequest: async () => {
+      db.providerCalls += 1;
+      if (db.providerError !== null) throw db.providerError;
+      return db.provider;
+    },
+  };
+});
+
+const { default: manageLinkHandler } = await import("../api/paystack/subscription/manage-link.mjs");
+const { CheckoutError } = await import("../api/_paystack.mjs");
+
+interface StubResponse {
+  statusCode: number;
+  headers: Record<string, string>;
+  body: Record<string, unknown> | null;
+  setHeader: (name: string, value: string) => StubResponse;
+  status: (code: number) => StubResponse;
+  send: (body: string) => StubResponse;
+}
+
+function response(): StubResponse {
+  const res: StubResponse = {
+    statusCode: 0,
+    headers: {},
+    body: null,
+    setHeader(name, value) {
+      res.headers[name] = value;
+      return res;
+    },
+    status(code) {
+      res.statusCode = code;
+      return res;
+    },
+    send(body) {
+      res.body = JSON.parse(body) as Record<string, unknown>;
+      return res;
+    },
+  };
+  return res;
+}
+
+async function callManageLink(options: { method?: string; body?: unknown; token?: boolean } = {}): Promise<StubResponse> {
+  const res = response();
+  const request = {
+    method: options.method ?? "POST",
+    headers: options.token === false ? {} : { authorization: "Bearer valid-access-token" },
+    body: options.body ?? {},
+  };
+  await manageLinkHandler(request as never, res as never);
+  return res;
+}
+
+beforeEach(() => {
+  db.rows = [];
+  db.user = { id: "user-a" };
+  db.authError = null;
+  db.provider = { link: "https://paystack.com/manage/abc" };
+  db.providerError = null;
+  db.providerCalls = 0;
+  db.queries = [];
+});
+
+describe("POST /api/paystack/subscription/manage-link", () => {
+  test("requires authentication and never calls Paystack without a session", async () => {
+    db.authError = new CheckoutError("Authentication is required.", 401, "authentication_required");
+    const res = await callManageLink({ token: false });
+    expect(res.statusCode).toBe(401);
+    expect(res.body?.code).toBe("authentication_required");
+    expect(db.providerCalls).toBe(0);
+  });
+
+  test("scopes the lookup to the authenticated owner even when another id is supplied", async () => {
+    db.rows = [subscription({ id: "someone-elses-id", creator_id: "user-b" })];
+    const res = await callManageLink({ body: { subscriptionId: "someone-elses-id" } });
+    // Another account's subscription is indistinguishable from a missing one.
+    expect(res.statusCode).toBe(404);
+    expect(res.body?.code).toBe("subscription_not_found");
+    expect(db.queries[0]?.filters).toMatchObject({ id: "someone-elses-id", creator_id: "user-a" });
+    expect(db.providerCalls).toBe(0);
+  });
+
+  test("refuses a subscription without a Paystack subscription code", async () => {
+    db.rows = [subscription({ creator_id: "user-a", provider_subscription_id: null })];
+    const res = await callManageLink();
+    expect(res.statusCode).toBe(409);
+    expect(res.body?.code).toBe("subscription_not_cancellable");
+    expect(String(res.body?.error)).toMatch(/no Paystack subscription code/i);
+    expect(db.providerCalls).toBe(0);
+  });
+
+  test("protects reconciliation-required and unconfirmed subscriptions", async () => {
+    for (const status of ["needs_reconciliation", "pending", "incomplete", "cancelled", "expired"]) {
+      db.rows = [subscription({ creator_id: "user-a", status })];
+      // Named explicitly: the default lookup only considers active/past_due.
+      const res = await callManageLink({ body: { subscriptionId: "11111111-1111-1111-1111-111111111111" } });
+      expect(res.statusCode).toBe(409);
+      expect(res.body?.code).toBe("subscription_not_cancellable");
+      expect(db.providerCalls).toBe(0);
+    }
+  });
+
+  test("explains a lapsed paid period instead of blaming a missing code", async () => {
+    db.rows = [subscription({ creator_id: "user-a", current_period_end: "2020-01-01T00:00:00.000Z" })];
+    const res = await callManageLink();
+    expect(res.statusCode).toBe(409);
+    expect(String(res.body?.error)).toMatch(/paid period has already ended/i);
+  });
+
+  test("reports a Paystack failure without marking anything cancelled", async () => {
+    db.rows = [subscription({ creator_id: "user-a" })];
+    db.providerError = new Error("Paystack request failed (500).");
+    const res = await callManageLink();
+    expect(res.statusCode).toBe(502);
+    expect(res.body?.code).toBe("provider_error");
+    expect(String(res.body?.error)).toMatch(/unchanged/i);
+  });
+
+  test("rejects an unexpected management URL instead of redirecting to it", async () => {
+    db.rows = [subscription({ creator_id: "user-a" })];
+    for (const link of ["https://evil.example/manage/abc", "http://paystack.com/manage/abc", null, 42]) {
+      db.provider = { link };
+      const res = await callManageLink();
+      expect(res.statusCode).toBe(502);
+      expect(res.body?.code).toBe("invalid_provider_response");
+    }
+  });
+
+  test("returns only the redirect URL and the renewal flag for a successful request", async () => {
+    db.rows = [subscription({ creator_id: "user-a", cancel_at_period_end: true })];
+    const res = await callManageLink({ body: { subscriptionId: "11111111-1111-1111-1111-111111111111" } });
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toEqual({ managementUrl: "https://paystack.com/manage/abc", alreadyScheduledForCancellation: true });
+    expect(JSON.stringify(res.body)).not.toContain("SUB_test_code");
+    expect(db.providerCalls).toBe(1);
+  });
+
+  test("rejects unsupported methods and malformed subscription identifiers", async () => {
+    expect((await callManageLink({ method: "GET" })).statusCode).toBe(405);
+    db.rows = [subscription({ creator_id: "user-a" })];
+    expect((await callManageLink({ body: { subscriptionId: 42 } })).statusCode).toBe(400);
+    expect(db.providerCalls).toBe(0);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Webhook ingest: signature, retries and event identity               */
+/* ------------------------------------------------------------------ */
+
+const webhookSecret = "sk_test_webhook_unit_secret";
+
+function signed(event: Record<string, unknown>): { rawBody: Buffer; signature: string } {
+  const rawBody = Buffer.from(JSON.stringify(event));
+  return { rawBody, signature: createHmac("sha512", webhookSecret).update(rawBody).digest("hex") };
+}
+
+describe("Paystack webhook ingest", () => {
+  const notRenewEvent = {
+    event: "subscription.not_renew",
+    data: { id: 90210, subscription_code: "SUB_test_code", status: "non-renewing", customer: { customer_code: "CUS_1" } },
+  };
+
+  test("rejects an unsigned or foreign-signed payload before any database work", async () => {
+    const { rawBody, signature } = signed(notRenewEvent);
+    const rpc = vi.fn();
+    expect((await ingestWebhook({ rawBody, signature: signature.replace(/.$/, (c) => (c === "0" ? "1" : "0")), secret: webhookSecret, rpc })).status).toBe("unauthorized");
+    expect((await ingestWebhook({ rawBody, signature: "", secret: webhookSecret, rpc })).status).toBe("unauthorized");
+    expect((await ingestWebhook({ rawBody, signature, secret: "sk_test_other_secret", rpc })).status).toBe("unauthorized");
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
+  test("a Paystack retry of the same event carries the same idempotency key", async () => {
+    const { rawBody, signature } = signed(notRenewEvent);
+    const calls: Array<Record<string, unknown>> = [];
+    const rpc = async (args: Record<string, unknown>) => {
+      calls.push(args);
+      return calls.length === 1 ? { processed: true, renewal_disabled: true } : { duplicate: true };
+    };
+    expect((await ingestWebhook({ rawBody, signature, secret: webhookSecret, rpc })).status).toBe("processed");
+    expect((await ingestWebhook({ rawBody, signature, secret: webhookSecret, rpc })).status).toBe("processed");
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.p_event_id).toBe(calls[1]?.p_event_id);
+    expect(calls[0]?.p_event_type).toBe("subscription.not_renew");
+  });
+
+  test("different lifecycle events for the same subscription stay distinct", async () => {
+    const disabled = { event: "subscription.disable", data: { id: 90211, subscription_code: "SUB_test_code", status: "complete" } };
+    const first = signed(notRenewEvent);
+    const second = signed(disabled);
+    const ids: unknown[] = [];
+    const rpc = async (args: Record<string, unknown>) => {
+      ids.push(args.p_event_id);
+      return { processed: true };
+    };
+    await ingestWebhook({ ...first, secret: webhookSecret, rpc });
+    await ingestWebhook({ ...second, secret: webhookSecret, rpc });
+    expect(ids[0]).not.toBe(ids[1]);
+  });
+
+  test("surfaces a database failure as retryable instead of reporting success", async () => {
+    const { rawBody, signature } = signed(notRenewEvent);
+    const outcome = await ingestWebhook({ rawBody, signature, secret: webhookSecret, rpc: async () => { throw new Error("database unavailable"); } });
+    expect(outcome.status).toBe("failed");
+  });
+
+  test("reports reconciliation events distinctly from processed ones", async () => {
+    const { rawBody, signature } = signed(notRenewEvent);
+    const outcome = await ingestWebhook({ rawBody, signature, secret: webhookSecret, rpc: async () => ({ reconciliation_required: true, reason: "subscription_not_active" }) });
+    expect(outcome.status).toBe("needs_reconciliation");
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Phase 18 lifecycle contract (static, no SQL is executed)            */
+/* ------------------------------------------------------------------ */
 
 const lifecycleSql = readFileSync(
   new URL("../../supabase/phase18-subscription-cancellation-lifecycle-migration.sql", import.meta.url),
   "utf8",
 );
 
+const entitlementSql = readFileSync(
+  new URL("../../supabase/phase14-paystack-hardening-migration.sql", import.meta.url),
+  "utf8",
+);
+
+function notRenewUpdate(): string {
+  const start = lifecycleSql.indexOf("if p_event_type = 'subscription.not_renew' then");
+  expect(start).toBeGreaterThan(-1);
+  const end = lifecycleSql.indexOf("update public.payment_webhook_events", start);
+  return lifecycleSql.slice(start, end);
+}
+
+function disableUpdate(): string {
+  const start = lifecycleSql.indexOf("set status = 'expired', cancel_at_period_end = true");
+  expect(start).toBeGreaterThan(-1);
+  return lifecycleSql.slice(start, lifecycleSql.indexOf("get diagnostics affected = row_count;", start));
+}
+
 describe("phase18 cancellation lifecycle migration", () => {
   test("subscription.not_renew keeps the paid subscription active", () => {
+    const update = notRenewUpdate();
     // Regression guard: the previous body mapped not_renew to 'cancelled',
     // which revoked access the user had already paid for.
     expect(lifecycleSql).not.toContain("'expired' else 'cancelled'");
     expect(lifecycleSql).not.toContain("status = next_status");
-    expect(lifecycleSql).toContain("set cancel_at_period_end = true, updated_at = now()");
+    expect(update).toContain("set cancel_at_period_end = true, updated_at = now()");
+    expect(update).not.toMatch(/set status\s*=/);
+    expect(update).toContain("and status in ('active', 'past_due')");
     expect(lifecycleSql).toContain("'renewal_disabled', true");
   });
 
-  test("subscription.disable still ends entitlement but never resurrects state", () => {
-    expect(lifecycleSql).toContain("set status = 'expired', cancel_at_period_end = true");
-    expect(lifecycleSql).toContain("and status <> 'expired'");
+  test("subscription.disable ends entitlement only for a real provider subscription", () => {
+    const update = disableUpdate();
+    expect(update).toContain("set status = 'expired', cancel_at_period_end = true");
+    expect(update).toContain("and status in ('active', 'past_due', 'cancelled')");
+    // Pending checkouts and reconciliation rows must never be overwritten.
+    expect(update).not.toContain("needs_reconciliation");
+    expect(update).not.toContain("'pending'");
+    expect(lifecycleSql).not.toContain("and status <> 'expired'");
   });
 
   test("cancellation events for inactive or code-less subscriptions are ignored", () => {
     expect(lifecycleSql).toContain("'subscription_code_missing'");
     expect(lifecycleSql).toContain("'subscription_not_active'");
-    expect(lifecycleSql).toContain("and status in ('active', 'past_due')");
+  });
+
+  test("a duplicate event cannot reach a state transition", () => {
+    const duplicateReturn = lifecycleSql.indexOf("jsonb_build_object('duplicate', true)");
+    const firstMutation = lifecycleSql.indexOf("update public.creator_subscriptions");
+    expect(duplicateReturn).toBeGreaterThan(-1);
+    expect(lifecycleSql).toContain("on conflict (provider, provider_event_id) do nothing");
+    expect(duplicateReturn).toBeLessThan(firstMutation);
+  });
+
+  test("paid access is preserved until the verified paid-through date", () => {
+    // Entitlement requires an active, unexpired row (phase14), so a non-renewing
+    // subscription keeps access, and expiry is the only thing that removes it.
+    expect(entitlementSql).toContain("and s.status = 'active'");
+    expect(entitlementSql).toContain("(s.current_period_end is null or s.current_period_end > now())");
+    expect(entitlementSql).toContain("where status in ('active', 'past_due')");
+    expect(entitlementSql).toContain("and current_period_end <= now();");
+    // The cancellation branch itself never expires the row.
+    expect(notRenewUpdate()).not.toContain("'expired'");
   });
 
   test("the migration is transactional and preserves the 8-argument signature", () => {
@@ -116,5 +428,10 @@ describe("phase18 cancellation lifecycle migration", () => {
     expect(lifecycleSql).toContain("commit;");
     expect(lifecycleSql).toContain("p_provider_plan_code text default null");
     expect(lifecycleSql).toContain("grant execute on function public.process_paystack_event(text, text, text, text, bigint, text, jsonb, text) to service_role;");
+    // Only the function body changes: no schema churn in this migration.
+    expect(lifecycleSql).not.toMatch(/alter table/i);
+    expect(lifecycleSql).not.toMatch(/drop constraint/i);
+    // Plans are joined for verification only; no plan, price or code is written.
+    expect(lifecycleSql).not.toMatch(/(update|insert into|delete from) public\.monetization_plans/i);
   });
 });

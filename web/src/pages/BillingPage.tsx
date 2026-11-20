@@ -178,6 +178,11 @@ export default function BillingPage(): ReactElement {
     } else if (subscription !== null) {
       setAwaitingConfirmation(true);
       setMessage("Awaiting Paystack's confirmation. If you completed the cancellation, this page updates once their webhook arrives; nothing has changed yet.");
+    } else if (data.latestSubscription !== null && ["expired", "cancelled"].includes(data.latestSubscription.status)) {
+      // Paystack disables the subscription on the next payment date, so the
+      // paid period can already be over by the time the user comes back.
+      setAwaitingConfirmation(false);
+      setMessage("If you completed the cancellation on Paystack, your paid period has ended and your account is now on the Free plan.");
     }
   }, [data]);
 

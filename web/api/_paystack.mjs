@@ -84,6 +84,8 @@ export async function paystackRequest(path, options = {}) {
   });
   const body = await response.json().catch(() => ({}));
   if (!response.ok || body.status !== true) throw new Error(body.message || `Paystack request failed (${response.status}).`);
+  // Responsive providers also fail with status:true and a null data payload.
+  if (body.data === null || body.data === undefined) throw new Error("Paystack returned no data for this request.");
   return body.data;
 }
 
@@ -328,9 +330,16 @@ export function assertPaystackManageLink(value) {
     throw new CheckoutError("Paystack returned an invalid subscription management link.", 502, "invalid_provider_response");
   }
   const host = url.hostname.toLowerCase();
-  const allowed = url.protocol === "https:" && PAYSTACK_MANAGEMENT_HOSTS.some((domain) => host === domain || host.endsWith(`.${domain}`));
+  const hostAllowed = PAYSTACK_MANAGEMENT_HOSTS.some((domain) => host === domain || host.endsWith(`.${domain}`));
+  // A redirect target must be plain https on a Paystack host: no credentials in
+  // the URL (which browsers honour before the host) and no unusual port.
+  const allowed = url.protocol === "https:"
+    && hostAllowed
+    && url.username === ""
+    && url.password === ""
+    && (url.port === "" || url.port === "443");
   if (!allowed) {
-    console.error("[paystack manage-link] rejected redirect target", { protocol: url.protocol, host });
+    console.error("[paystack manage-link] rejected redirect target", { protocol: url.protocol, host, port: url.port, hasCredentials: url.username !== "" || url.password !== "" });
     throw new CheckoutError("Paystack returned an unexpected subscription management link.", 502, "invalid_provider_response");
   }
   return url.toString();

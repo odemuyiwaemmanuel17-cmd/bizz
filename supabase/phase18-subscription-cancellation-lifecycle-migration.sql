@@ -14,9 +14,12 @@
 --   * `subscription.not_renew` sets cancel_at_period_end = true and leaves the
 --     status alone; expire_due_creator_subscriptions() ends the plan when
 --     current_period_end passes.
---   * `subscription.disable` still expires the subscription, but only when the
---     row is not already expired, so an out-of-order or duplicate event cannot
---     overwrite a more advanced state.
+--   * `subscription.disable` still expires the subscription, but only from a
+--     state that belongs to a real provider subscription
+--     (active, past_due or cancelled). Pending/incomplete checkouts and rows
+--     awaiting reconciliation are never overwritten, and an already expired
+--     row is left alone, so an out-of-order or duplicate event cannot destroy
+--     a more advanced or reviewable state.
 --   * Cancellation events with no subscription code, or for a subscription that
 --     is no longer active, are recorded as 'ignored' instead of mutating rows.
 --
@@ -508,8 +511,11 @@ begin
   -- would revoke a period the user has already paid for.
   --
   -- subscription.disable is the terminal state and does end entitlement, but
-  -- only for rows that are not already expired: an out-of-order or duplicated
-  -- disable must never overwrite a newer, more advanced lifecycle state.
+  -- only for rows that represent a real provider subscription (active,
+  -- past_due or a legacy 'cancelled'): an out-of-order or duplicated disable
+  -- must never overwrite a newer, more advanced lifecycle state, and it must
+  -- never erase a checkout or reconciliation state that a human still has to
+  -- review.
   -- -------------------------------------------------------------------------
   if p_event_type in ('subscription.not_renew', 'subscription.disable') then
     if subscription_code is null then
@@ -542,12 +548,12 @@ begin
     set status = 'expired', cancel_at_period_end = true, updated_at = now()
     where provider = 'paystack'
       and provider_subscription_id = subscription_code
-      and status <> 'expired';
+      and status in ('active', 'past_due', 'cancelled');
     get diagnostics affected = row_count;
 
     if affected = 0 then
       update public.payment_webhook_events
-      set status = 'ignored', processed_at = now(), error_message = 'Disable event for an already expired or unknown subscription.'
+      set status = 'ignored', processed_at = now(), error_message = 'Disable event for an expired, unverified or unknown subscription.'
       where id = event_row.id;
       return jsonb_build_object('ignored', true, 'reason', 'subscription_not_active');
     end if;

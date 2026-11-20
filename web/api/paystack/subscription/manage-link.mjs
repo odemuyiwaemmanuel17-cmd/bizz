@@ -25,11 +25,31 @@ const NOT_CANCELLABLE_MESSAGES = Object.freeze({
   expired: "This subscription has already ended.",
 });
 
-function explain(row) {
-  if (row.status === "active" || row.status === "past_due") {
+/**
+ * Explains why a loaded row is not cancellable. The reason must match the real
+ * cause: a lapsed paid period is not the same as a missing provider code, and
+ * telling the user the wrong one sends them to support for no reason.
+ */
+function explain(row, now) {
+  if (row.status === "pending" || row.status === "incomplete" || row.status === "needs_reconciliation") {
+    return NOT_CANCELLABLE_MESSAGES[row.status];
+  }
+  if (row.status === "cancelled" || row.status === "expired") {
+    return NOT_CANCELLABLE_MESSAGES[row.status];
+  }
+  if (row.provider !== "paystack") {
+    return "This subscription is not managed by Paystack, so it cannot be cancelled here.";
+  }
+  if (typeof row.provider_subscription_id !== "string" || row.provider_subscription_id.trim().length === 0) {
     return "This subscription has no Paystack subscription code, so it cannot be managed on Paystack.";
   }
-  return NOT_CANCELLABLE_MESSAGES[row.status] ?? "This subscription cannot be cancelled from HustleHub.";
+  if (typeof row.current_period_end === "string" && row.current_period_end.length > 0) {
+    const end = Date.parse(row.current_period_end);
+    if (!Number.isFinite(end) || end <= now) {
+      return "This subscription's paid period has already ended, so there is nothing left to cancel.";
+    }
+  }
+  return "This subscription cannot be cancelled from HustleHub.";
 }
 
 /**
@@ -78,8 +98,9 @@ export default async function handler(request, response) {
     if (subscription === null) {
       throw new CheckoutError("No cancellable subscription was found for this account.", 404, "subscription_not_found");
     }
-    if (!isCancellableSubscription(subscription)) {
-      throw new CheckoutError(explain(subscription), 409, "subscription_not_cancellable");
+    const now = Date.now();
+    if (!isCancellableSubscription(subscription, now)) {
+      throw new CheckoutError(explain(subscription, now), 409, "subscription_not_cancellable");
     }
 
     const code = subscription.provider_subscription_id;
