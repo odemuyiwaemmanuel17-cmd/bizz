@@ -52,31 +52,88 @@ function explain(row, now) {
   return "This subscription cannot be cancelled from HustleHub.";
 }
 
+/** Statuses that can still represent a live provider subscription. */
+const LIVE_SUBSCRIPTION_STATUSES = Object.freeze(["active", "past_due"]);
+
 /**
- * Loads the subscription strictly by the authenticated user's id. A code, an
+ * Loads one subscription strictly by the authenticated user's id. A code, an
  * owner id, or an email supplied by the browser is never used for ownership.
  */
-async function loadSubscription(client, userId, requestedId) {
-  if (requestedId !== null) {
-    const result = await client
-      .from("creator_subscriptions")
-      .select(SUBSCRIPTION_FIELDS)
-      .eq("id", requestedId)
-      .eq("creator_id", userId)
-      .maybeSingle();
-    if (result.error) throw result.error;
-    return result.data ?? null;
-  }
+async function loadRequestedSubscription(client, userId, requestedId) {
+  const result = await client
+    .from("creator_subscriptions")
+    .select(SUBSCRIPTION_FIELDS)
+    .eq("id", requestedId)
+    .eq("creator_id", userId)
+    .maybeSingle();
+  if (result.error) throw result.error;
+  return result.data ?? null;
+}
+
+/**
+ * Every live row for the owner, newest first with an id tiebreaker so the
+ * order is total even when two rows share a created_at. The endpoint never
+ * manages "whatever the database returned first".
+ */
+async function loadLiveSubscriptions(client, userId) {
   const result = await client
     .from("creator_subscriptions")
     .select(SUBSCRIPTION_FIELDS)
     .eq("creator_id", userId)
-    .in("status", ["active", "past_due"])
+    .in("status", LIVE_SUBSCRIPTION_STATUSES)
     .order("created_at", { ascending: false })
+    .order("id", { ascending: false });
+  if (result.error) throw result.error;
+  return Array.isArray(result.data) ? result.data : [];
+}
+
+/** Deterministic fallback: the newest row of any status, used only to explain. */
+async function loadLatestSubscription(client, userId) {
+  const result = await client
+    .from("creator_subscriptions")
+    .select(SUBSCRIPTION_FIELDS)
+    .eq("creator_id", userId)
+    .order("created_at", { ascending: false })
+    .order("id", { ascending: false })
     .limit(1)
     .maybeSingle();
   if (result.error) throw result.error;
   return result.data ?? null;
+}
+
+/**
+ * Resolves the subscription a request may manage.
+ *
+ * An explicit id is always honoured only after the same ownership and
+ * eligibility checks as an implicit one. Without an id, exactly one eligible
+ * live Paystack subscription is managed; several eligible rows are refused so
+ * the account owner chooses, and none is explained with the real reason.
+ */
+async function resolveSubscription(client, userId, requestedId, now) {
+  if (requestedId !== null) {
+    const subscription = await loadRequestedSubscription(client, userId, requestedId);
+    // Another account's subscription is indistinguishable from a missing one.
+    if (subscription === null) return { subscription: null, status: 404 };
+    if (!isCancellableSubscription(subscription, now)) return { subscription, status: 409, reason: explain(subscription, now) };
+    return { subscription, status: 200 };
+  }
+
+  const live = await loadLiveSubscriptions(client, userId);
+  const eligible = live.filter((row) => isCancellableSubscription(row, now));
+  if (eligible.length > 1) {
+    return {
+      subscription: null,
+      status: 409,
+      code: "subscription_selection_required",
+      reason: `This account has ${eligible.length} live subscriptions. Choose the subscription you want to manage; HustleHub will not change an arbitrary one.`,
+    };
+  }
+  if (eligible.length === 1) return { subscription: eligible[0], status: 200 };
+
+  // Nothing manageable: explain the most relevant live row, else the newest row.
+  const row = live[0] ?? (await loadLatestSubscription(client, userId));
+  if (row === null) return { subscription: null, status: 404 };
+  return { subscription: row, status: 409, reason: explain(row, now) };
 }
 
 export default async function handler(request, response) {
@@ -93,15 +150,15 @@ export default async function handler(request, response) {
     }
     const requestedId = typeof rawId === "string" && rawId.trim().length > 0 ? rawId.trim() : null;
 
-    const subscription = await loadSubscription(client, user.id, requestedId);
-    // Another account's subscription is indistinguishable from a missing one.
-    if (subscription === null) {
+    const now = Date.now();
+    const resolved = await resolveSubscription(client, user.id, requestedId, now);
+    if (resolved.status === 404) {
       throw new CheckoutError("No cancellable subscription was found for this account.", 404, "subscription_not_found");
     }
-    const now = Date.now();
-    if (!isCancellableSubscription(subscription, now)) {
-      throw new CheckoutError(explain(subscription, now), 409, "subscription_not_cancellable");
+    if (resolved.status === 409) {
+      throw new CheckoutError(resolved.reason, 409, resolved.code ?? "subscription_not_cancellable");
     }
+    const subscription = resolved.subscription;
 
     const code = subscription.provider_subscription_id;
     let providerData;

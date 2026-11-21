@@ -93,6 +93,11 @@ export interface MonetizationOverview {
   readonly pendingCheckout: CreatorSubscription | null;
   /** Most recent subscription row of any status, for explicit status labels. */
   readonly latestSubscription: CreatorSubscription | null;
+  /**
+   * Newest live (active or past-due) subscription the server considers
+   * cancellable. Null when no row qualifies.
+   */
+  readonly manageableSubscription: CreatorSubscription | null;
   readonly transactions: readonly MonetizationTransaction[];
   readonly promotionOrders: readonly PromotionOrderSummary[];
   readonly payouts: readonly CreatorPayoutSummary[];
@@ -141,6 +146,7 @@ interface PaymentHistoryResponse {
   readonly subscription: CreatorSubscription | null;
   readonly pendingCheckout: CreatorSubscription | null;
   readonly latestSubscription: CreatorSubscription | null;
+  readonly manageableSubscription: CreatorSubscription | null;
   readonly transactions: Array<Record<string, unknown>>;
 }
 
@@ -158,6 +164,23 @@ const SUBSCRIPTION_LABELS: Record<string, string> = {
 /** Clear, explicit label for every subscription state the API can return. */
 export function subscriptionStatusLabel(status: string): string {
   return SUBSCRIPTION_LABELS[status] ?? status.replaceAll("_", " ").replace(/^./, (character) => character.toUpperCase());
+}
+
+/**
+ * The subscription the billing UI may hand to Paystack's management page.
+ *
+ * A past-due subscription qualifies (stopping future charges is exactly what
+ * that owner needs), but pending, incomplete, cancelled, expired and
+ * reconciliation rows never do. The server re-validates the same row by id, so
+ * this only decides whether the control is shown; it grants nothing.
+ */
+export function subscriptionCancellationTarget(
+  subscription: CreatorSubscription | null,
+  manageable: CreatorSubscription | null,
+): CreatorSubscription | null {
+  const candidate = manageable !== null && manageable.cancellable === true ? manageable : subscription;
+  if (candidate === null || candidate.cancellable !== true) return null;
+  return candidate.status === "active" || candidate.status === "past_due" ? candidate : null;
 }
 
 /** Mirrors has_monetization_entitlement: only active, unexpired rows count. */
@@ -247,6 +270,7 @@ export async function getMonetizationOverview(): Promise<MonetizationOverview> {
     subscription: history.subscription,
     pendingCheckout: history.pendingCheckout,
     latestSubscription: history.latestSubscription,
+    manageableSubscription: history.manageableSubscription,
     transactions: history.transactions.map((row) => ({
       id: String(row.id), transactionKind: String(row.transactionKind) as MonetizationTransaction["transactionKind"], status: String(row.status) as MonetizationTransaction["status"],
       amountCents: numberValue(row.amountCents), currency: String(row.currency), platformFeeCents: numberValue(row.platformFeeCents), creatorNetCents: numberValue(row.creatorNetCents), createdAt: String(row.createdAt),
@@ -268,6 +292,7 @@ export async function getPaymentHistory(): Promise<PaymentHistoryResponse> {
     subscription: mapSubscriptionRow(body.subscription),
     pendingCheckout: mapSubscriptionRow(body.pendingCheckout),
     latestSubscription: mapSubscriptionRow(body.latestSubscription),
+    manageableSubscription: mapSubscriptionRow(body.manageableSubscription),
     transactions: body.transactions.filter((row): row is Record<string, unknown> => row !== null && typeof row === "object"),
   };
 }

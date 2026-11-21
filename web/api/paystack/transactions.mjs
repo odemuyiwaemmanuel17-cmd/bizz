@@ -26,18 +26,26 @@ export default async function handler(request, response) {
     const expiry = await client.rpc("expire_due_creator_subscriptions");
     if (expiry.error) throw new Error(expiry.error.message);
     const nowIso = new Date().toISOString();
-    const [transactions, effective, pending, latest] = await Promise.all([
+    const [transactions, effective, pending, latest, manageable] = await Promise.all([
       client.from("payment_transactions").select("id,transaction_kind,status,amount_cents,currency,platform_fee_cents,creator_net_cents,provider,provider_reference,created_at,paid_at,failure_reason,reconciliation_reason").or(`buyer_id.eq.${user.id},creator_id.eq.${user.id}`).order("created_at", { ascending: false }).limit(50),
       client.from("creator_subscriptions").select(SUBSCRIPTION_FIELDS).eq("creator_id", user.id).eq("status", "active").or(`current_period_end.is.null,current_period_end.gt.${nowIso}`).order("created_at", { ascending: false }).limit(1).maybeSingle(),
       client.from("creator_subscriptions").select(SUBSCRIPTION_FIELDS).eq("creator_id", user.id).in("status", ["pending", "incomplete"]).order("created_at", { ascending: false }).limit(1).maybeSingle(),
-      client.from("creator_subscriptions").select(SUBSCRIPTION_FIELDS).eq("creator_id", user.id).order("created_at", { ascending: false }).limit(1).maybeSingle(),
+      client.from("creator_subscriptions").select(SUBSCRIPTION_FIELDS).eq("creator_id", user.id).order("created_at", { ascending: false }).order("id", { ascending: false }).limit(1).maybeSingle(),
+      // Every live row, newest first with an id tiebreaker. The UI may only
+      // offer cancellation for a row the server considers cancellable; the
+      // manage-link endpoint re-checks ownership and eligibility by id.
+      client.from("creator_subscriptions").select(SUBSCRIPTION_FIELDS).eq("creator_id", user.id).in("status", ["active", "past_due"]).order("created_at", { ascending: false }).order("id", { ascending: false }).limit(20),
     ]);
-    for (const result of [transactions, effective, pending, latest]) {
+    for (const result of [transactions, effective, pending, latest, manageable]) {
       if (result.error) throw new Error(result.error.message);
     }
+    const liveRows = Array.isArray(manageable.data) ? manageable.data : [];
     return json(response, 200, {
       // Only a verified, unexpired, active subscription can be the current plan.
       subscription: mapSubscription(effective.data),
+      // Newest cancellable live subscription, so a past-due row is manageable
+      // too; the first live row is returned (not cancellable) to explain why.
+      manageableSubscription: mapSubscription(liveRows.find((row) => isCancellableSubscription(row)) ?? liveRows[0] ?? null),
       // Unconfirmed checkout attempts are reported separately, never as a plan.
       pendingCheckout: mapSubscription(pending.data),
       // Latest record gives the UI an explicit label for cancelled / expired /

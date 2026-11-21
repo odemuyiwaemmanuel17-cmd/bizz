@@ -103,7 +103,11 @@ const db = vi.hoisted(() => ({
   provider: null as unknown,
   providerError: null as Error | null,
   providerCalls: 0,
-  queries: [] as Array<{ table: string; filters: Record<string, unknown> }>,
+  queries: [] as Array<{
+    table: string;
+    filters: Record<string, unknown>;
+    orders: Array<{ column: string; ascending: boolean }>;
+  }>,
 }));
 
 vi.mock("../api/_paystack.mjs", async (importOriginal) => {
@@ -113,7 +117,20 @@ vi.mock("../api/_paystack.mjs", async (importOriginal) => {
     adminClient: () => ({
       from(table: string) {
         const filters: Record<string, unknown> = {};
-        db.queries.push({ table, filters });
+        const orders: Array<{ column: string; ascending: boolean }> = [];
+        db.queries.push({ table, filters, orders });
+        // Mirrors PostgREST: filter, then order by every requested column.
+        const matches = () => db.rows
+          .filter((row) => Object.entries(filters).every(([key, value]) => (Array.isArray(value) ? value.includes(row[key]) : row[key] === value)))
+          .sort((a, b) => {
+            for (const { column, ascending } of orders) {
+              const left = String(a[column] ?? "");
+              const right = String(b[column] ?? "");
+              if (left === right) continue;
+              return (left < right ? -1 : 1) * (ascending ? 1 : -1);
+            }
+            return 0;
+          });
         const chain = {
           select: () => chain,
           eq: (column: string, value: unknown) => {
@@ -124,12 +141,13 @@ vi.mock("../api/_paystack.mjs", async (importOriginal) => {
             filters[column] = values;
             return chain;
           },
-          order: () => chain,
+          order: (column: string, options?: { ascending?: boolean }) => {
+            orders.push({ column, ascending: options?.ascending !== false });
+            return chain;
+          },
           limit: () => chain,
-          maybeSingle: async () => ({
-            data: db.rows.find((row) => Object.entries(filters).every(([key, value]) => (Array.isArray(value) ? value.includes(row[key]) : row[key] === value))) ?? null,
-            error: null,
-          }),
+          maybeSingle: async () => ({ data: matches()[0] ?? null, error: null }),
+          then: (resolve: (value: unknown) => unknown) => resolve({ data: matches(), error: null }),
         };
         return chain;
       },
@@ -272,6 +290,112 @@ describe("POST /api/paystack/subscription/manage-link", () => {
     expect(res.body).toEqual({ managementUrl: "https://paystack.com/manage/abc", alreadyScheduledForCancellation: true });
     expect(JSON.stringify(res.body)).not.toContain("SUB_test_code");
     expect(db.providerCalls).toBe(1);
+  });
+
+  test("manages an explicitly selected past-due subscription", async () => {
+    db.rows = [subscription({ creator_id: "user-a", status: "past_due" })];
+    const res = await callManageLink({ body: { subscriptionId: "11111111-1111-1111-1111-111111111111" } });
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toEqual({ managementUrl: "https://paystack.com/manage/abc", alreadyScheduledForCancellation: false });
+    expect(db.providerCalls).toBe(1);
+  });
+
+  test("manages a lone past-due subscription without an explicit id", async () => {
+    db.rows = [subscription({ creator_id: "user-a", status: "past_due", cancel_at_period_end: true })];
+    const res = await callManageLink();
+    expect(res.statusCode).toBe(200);
+    expect(res.body?.alreadyScheduledForCancellation).toBe(true);
+  });
+
+  test("refuses a past-due subscription whose paid period is over", async () => {
+    db.rows = [subscription({ creator_id: "user-a", status: "past_due", current_period_end: "2020-01-01T00:00:00.000Z" })];
+    const res = await callManageLink();
+    expect(res.statusCode).toBe(409);
+    expect(res.body?.code).toBe("subscription_not_cancellable");
+    expect(db.providerCalls).toBe(0);
+  });
+
+  test("refuses to guess between two live subscriptions and requires selection", async () => {
+    db.rows = [
+      subscription({ id: "older", creator_id: "user-a", created_at: "2026-01-01T00:00:00.000Z" }),
+      subscription({ id: "newer", creator_id: "user-a", provider_subscription_id: "SUB_second", created_at: "2026-02-01T00:00:00.000Z" }),
+    ];
+    const res = await callManageLink();
+    expect(res.statusCode).toBe(409);
+    expect(res.body?.code).toBe("subscription_selection_required");
+    expect(String(res.body?.error)).toMatch(/2 live subscriptions/i);
+    expect(db.providerCalls).toBe(0);
+  });
+
+  test("an active and a past-due subscription are also ambiguous", async () => {
+    db.rows = [
+      subscription({ id: "active", creator_id: "user-a", created_at: "2026-01-01T00:00:00.000Z" }),
+      subscription({ id: "due", creator_id: "user-a", status: "past_due", created_at: "2026-02-01T00:00:00.000Z" }),
+    ];
+    const res = await callManageLink();
+    expect(res.statusCode).toBe(409);
+    expect(res.body?.code).toBe("subscription_selection_required");
+    expect(db.providerCalls).toBe(0);
+  });
+
+  test("an explicit id still resolves an ambiguous account, for that row only", async () => {
+    db.rows = [
+      subscription({ id: "older", creator_id: "user-a", created_at: "2026-01-01T00:00:00.000Z" }),
+      subscription({ id: "newer", creator_id: "user-a", provider_subscription_id: "SUB_second", created_at: "2026-02-01T00:00:00.000Z" }),
+    ];
+    const res = await callManageLink({ body: { subscriptionId: "older" } });
+    expect(res.statusCode).toBe(200);
+    expect(db.providerCalls).toBe(1);
+    expect(db.queries[0]?.filters).toMatchObject({ id: "older", creator_id: "user-a" });
+  });
+
+  test("one live subscription is managed even when lapsed or unverified rows also exist", async () => {
+    const noise = [
+      subscription({ id: "expired", creator_id: "user-a", status: "expired", created_at: "2026-03-01T00:00:00.000Z" }),
+      subscription({ id: "pending", creator_id: "user-a", status: "pending", created_at: "2026-03-02T00:00:00.000Z" }),
+      subscription({ id: "review", creator_id: "user-a", status: "needs_reconciliation", created_at: "2026-03-03T00:00:00.000Z" }),
+    ];
+    for (const extra of noise) {
+      db.rows = [subscription({ id: "live", creator_id: "user-a", created_at: "2026-01-01T00:00:00.000Z" }), extra];
+      db.providerCalls = 0;
+      const res = await callManageLink();
+      expect(res.statusCode).toBe(200);
+      expect(db.queries[0]?.filters).toMatchObject({ creator_id: "user-a", status: ["active", "past_due"] });
+      expect(db.providerCalls).toBe(1);
+    }
+  });
+
+  test("explains the only record when it is not manageable", async () => {
+    db.rows = [subscription({ creator_id: "user-a", status: "needs_reconciliation", provider: null })];
+    const res = await callManageLink();
+    expect(res.statusCode).toBe(409);
+    expect(res.body?.code).toBe("subscription_not_cancellable");
+    expect(String(res.body?.error)).toMatch(/manual review/i);
+    expect(db.providerCalls).toBe(0);
+  });
+
+  test("a paid period with no provider code is explained, not treated as ambiguous", async () => {
+    db.rows = [subscription({ creator_id: "user-a", provider_subscription_id: "" })];
+    const res = await callManageLink();
+    expect(res.statusCode).toBe(409);
+    expect(String(res.body?.error)).toMatch(/no Paystack subscription code/i);
+  });
+
+  test("returns 404 when the account has no subscription rows at all", async () => {
+    const res = await callManageLink();
+    expect(res.statusCode).toBe(404);
+    expect(res.body?.code).toBe("subscription_not_found");
+    expect(db.providerCalls).toBe(0);
+  });
+
+  test("orders live rows deterministically, never relying on storage order", async () => {
+    db.rows = [subscription({ creator_id: "user-a" })];
+    await callManageLink();
+    const liveQuery = db.queries[0];
+    expect(liveQuery?.orders).toEqual([
+      { column: "created_at", ascending: false },
+      { column: "id", ascending: false },
+    ]);
   });
 
   test("rejects unsupported methods and malformed subscription identifiers", async () => {
