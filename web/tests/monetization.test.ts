@@ -1,6 +1,12 @@
 import { test } from "vitest";
 import assert from "node:assert/strict";
-import { formatMinorAmount, isActiveSubscription, subscriptionCancellationTarget, type CreatorSubscription } from "../src/lib/monetization";
+import {
+  eligibleCancellationSubscriptions,
+  formatMinorAmount,
+  isActiveSubscription,
+  selectedCancellationSubscription,
+  type CreatorSubscription,
+} from "../src/lib/monetization";
 
 test("formatMinorAmount preserves the supplied transaction currency", () => {
   assert.equal(formatMinorAmount(1250, "USD"), "$12.50");
@@ -20,41 +26,57 @@ function subscriptionRow(overrides: Partial<CreatorSubscription> = {}): CreatorS
   };
 }
 
-test("billing offers cancellation for an active subscription", () => {
-  const row = subscriptionRow();
-  assert.equal(subscriptionCancellationTarget(row, row), row);
-  assert.equal(subscriptionCancellationTarget(row, null), row);
-});
-
-test("billing offers cancellation for a cancellable past-due subscription", () => {
-  const pastDue = subscriptionRow({ status: "past_due" });
-  // The server flags it cancellable so the owner can stop further charges...
-  assert.equal(subscriptionCancellationTarget(null, pastDue), pastDue);
+test("billing offers an active subscription and a cancellable past-due one", () => {
+  const active = subscriptionRow({ id: "live" });
+  const pastDue = subscriptionRow({ id: "due", status: "past_due" });
+  // The server flags both cancellable so the owner can stop future charges...
+  assert.deepEqual(eligibleCancellationSubscriptions([active, pastDue]), [active, pastDue]);
   // ...but a past-due row is never the current paid plan.
   assert.equal(isActiveSubscription(pastDue), false);
 });
 
-test("billing never offers cancellation for a state that is not live", () => {
+test("billing never offers a state that is not live or not server-approved", () => {
   for (const status of ["pending", "incomplete", "needs_reconciliation", "cancelled", "expired"]) {
-    // Even a server row wrongly flagged cancellable cannot enable the control.
-    assert.equal(subscriptionCancellationTarget(subscriptionRow({ status, cancellable: true }), null), null);
+    // Even a row wrongly flagged cancellable cannot enable the control.
+    assert.deepEqual(eligibleCancellationSubscriptions([subscriptionRow({ status })]), []);
   }
+  assert.deepEqual(eligibleCancellationSubscriptions([subscriptionRow({ cancellable: false })]), []);
+  assert.deepEqual(eligibleCancellationSubscriptions([]), []);
 });
 
-test("billing requires the server's cancellable decision", () => {
-  assert.equal(subscriptionCancellationTarget(subscriptionRow({ cancellable: false }), null), null);
-  assert.equal(subscriptionCancellationTarget(null, subscriptionRow({ cancellable: false })), null);
-  assert.equal(subscriptionCancellationTarget(null, null), null);
+test("a lone eligible subscription is manageable without a choice", () => {
+  const only = subscriptionRow({ id: "only" });
+  assert.equal(selectedCancellationSubscription([only], null), only);
+  // An unreachable id is ignored: the lone row is the one that exists.
+  assert.equal(selectedCancellationSubscription([only], "someone-elses-id"), only);
 });
 
-test("the server-selected live row wins when the current plan is not cancellable", () => {
+test("two active subscriptions are never reduced to the newest row", () => {
+  const newer = subscriptionRow({ id: "newer", createdAt: "2026-02-01T00:00:00.000Z" });
+  const older = subscriptionRow({ id: "older", createdAt: "2026-01-01T00:00:00.000Z" });
+  // Server order puts the newest first; nothing may be selected from it.
+  assert.equal(selectedCancellationSubscription([newer, older], null), null);
+  assert.equal(selectedCancellationSubscription([newer, older], "older"), older);
+  assert.equal(selectedCancellationSubscription([newer, older], "newer"), newer);
+});
+
+test("an active and a past-due subscription both require an explicit choice", () => {
+  const active = subscriptionRow({ id: "active" });
   const pastDue = subscriptionRow({ id: "due", status: "past_due" });
-  // No cancellable active row: the past-due row is the target.
-  assert.equal(subscriptionCancellationTarget(subscriptionRow({ cancellable: false }), pastDue), pastDue);
-  // The row the server selected as manageable is the one managed here too,
-  // rather than a second control for a different subscription.
-  const active = subscriptionRow({ id: "live" });
-  assert.equal(subscriptionCancellationTarget(active, pastDue), pastDue);
-  // A row the server did not flag cancellable cannot override the active plan.
-  assert.equal(subscriptionCancellationTarget(active, subscriptionRow({ status: "past_due", cancellable: false })), active);
+  assert.equal(selectedCancellationSubscription([active, pastDue], null), null);
+  assert.equal(selectedCancellationSubscription([active, pastDue], "due"), pastDue);
+  assert.equal(selectedCancellationSubscription([active, pastDue], "active"), active);
+});
+
+test("a selection outside the eligible list is refused, not coerced", () => {
+  const active = subscriptionRow({ id: "active" });
+  const other = subscriptionRow({ id: "other" });
+  const reconciliation = subscriptionRow({ id: "review", status: "needs_reconciliation" });
+  const rows = [active, other, reconciliation];
+  // A foreign id, an ineligible id and a blank selection all resolve to nothing.
+  assert.equal(selectedCancellationSubscription(rows, "not-mine"), null);
+  assert.equal(selectedCancellationSubscription(rows, "review"), null);
+  assert.equal(selectedCancellationSubscription(rows, "  "), null);
+  // Duplicate ids in the payload cannot create a silent default either.
+  assert.equal(selectedCancellationSubscription([active, active], "active"), active);
 });

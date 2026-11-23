@@ -2,12 +2,13 @@ import { useEffect, useRef, useState, type ReactElement } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useAuth } from "../hooks/useAuth";
 import {
+  eligibleCancellationSubscriptions,
   formatMinorAmount,
   getMonetizationOverview,
   isActiveSubscription,
   requestSubscriptionManageLink,
+  selectedCancellationSubscription,
   startPaystackCheckout,
-  subscriptionCancellationTarget,
   subscriptionStatusLabel,
   verifyPaystackPayment,
   type MonetizationOverview,
@@ -121,6 +122,8 @@ export default function BillingPage(): ReactElement {
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [cancelOpen, setCancelOpen] = useState(false);
+  // Set only by an explicit choice from the owner's own subscriptions.
+  const [selectedSubscriptionId, setSelectedSubscriptionId] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [awaitingConfirmation, setAwaitingConfirmation] = useState(false);
@@ -181,13 +184,14 @@ export default function BillingPage(): ReactElement {
       returning = false;
     }
     if (!returning) return;
-    const subscription = data.manageableSubscription ?? data.subscription;
-    if (subscription !== null && subscription.cancelAtPeriodEnd) {
+    const live = data.liveSubscriptions;
+    const stopping = live.filter((row) => row.cancelAtPeriodEnd);
+    if (stopping.length > 0) {
       setAwaitingConfirmation(false);
-      setMessage(subscription.status === "past_due"
+      setMessage(stopping.some((row) => row.status === "past_due")
         ? "Paystack confirmed the cancellation. Automatic renewal has stopped and no further payment will be attempted."
         : "Paystack confirmed the cancellation. Automatic renewal has stopped and your benefits remain until the paid-through date below.");
-    } else if (subscription !== null) {
+    } else if (live.length > 0) {
       setAwaitingConfirmation(true);
       setMessage("Awaiting Paystack's confirmation. If you completed the cancellation, this page updates once their webhook arrives; nothing has changed yet.");
     } else if (data.latestSubscription !== null && ["expired", "cancelled"].includes(data.latestSubscription.status)) {
@@ -210,7 +214,9 @@ export default function BillingPage(): ReactElement {
     }
   }
 
-  function openCancelDialog(): void {
+  /** Opens the confirmation for one specific subscription the owner chose. */
+  function openCancelDialog(subscriptionId: string | null): void {
+    setSelectedSubscriptionId(subscriptionId);
     setCancelError(null);
     setCancelling(false);
     setCancelOpen(true);
@@ -219,6 +225,8 @@ export default function BillingPage(): ReactElement {
   function closeCancelDialog(): void {
     if (cancelling) return;
     setCancelOpen(false);
+    // A dismissed dialog forgets the choice: nothing stays selected by default.
+    setSelectedSubscriptionId(null);
     setCancelError(null);
   }
 
@@ -250,9 +258,14 @@ export default function BillingPage(): ReactElement {
   // Only an active or past-due live Paystack row may be sent to Paystack. A
   // past-due row is cancellable so the owner can stop further charges, but it
   // never counts as the current paid plan.
-  const cancellationTarget = subscriptionCancellationTarget(data.subscription, data.manageableSubscription);
-  const pastDueSubscription = cancellationTarget !== null && cancellationTarget.status === "past_due" ? cancellationTarget : null;
-  const pastDuePlan = pastDueSubscription ? data.plans.find((plan) => plan.code === pastDueSubscription.planCode) : null;
+  const eligibleSubscriptions = eligibleCancellationSubscriptions(data.liveSubscriptions);
+  // Exactly one live subscription needs no choice; several are listed so the
+  // owner picks one, and nothing is sent to Paystack until they do.
+  const singleTarget = eligibleSubscriptions.length === 1 ? eligibleSubscriptions[0] ?? null : null;
+  const requiresSelection = eligibleSubscriptions.length > 1;
+  const cancellationTarget = selectedCancellationSubscription(data.liveSubscriptions, selectedSubscriptionId);
+  const pastDueSubscriptions = data.liveSubscriptions.filter((row) => row.status === "past_due");
+  const planName = (planCode: string): string => data.plans.find((plan) => plan.code === planCode)?.name ?? planCode;
   const current = paidSubscription ? data.plans.find((plan) => plan.code === paidSubscription.planCode) : data.plans.find((plan) => plan.code === "free");
   const pendingPlan = data.pendingCheckout ? data.plans.find((plan) => plan.code === data.pendingCheckout?.planCode) : null;
   const lapsed = data.latestSubscription !== null
@@ -316,10 +329,10 @@ export default function BillingPage(): ReactElement {
               </dl>
             )}
           </div>
-          {cancellationTarget !== null && cancellationTarget.status === "active" && (
+          {singleTarget !== null && singleTarget.status === "active" && (
             <div className="flex flex-col items-start gap-2 sm:items-end">
-              <button type="button" onClick={openCancelDialog} className="btn-glass border-amber-200/30 text-amber-100">
-                {cancellationTarget.cancelAtPeriodEnd ? "Manage subscription" : "Cancel Subscription"}
+              <button type="button" onClick={() => openCancelDialog(singleTarget.id)} className="btn-glass border-amber-200/30 text-amber-100">
+                {singleTarget.cancelAtPeriodEnd ? "Manage subscription" : "Cancel Subscription"}
               </button>
               <p className="max-w-xs text-xs leading-5 text-slate-500">
                 Cancellation is completed on Paystack. Your plan stays active until the paid-through date.
@@ -351,35 +364,80 @@ export default function BillingPage(): ReactElement {
         </section>
       )}
 
-      {pastDueSubscription && (
-        <section className="mt-5 rounded-2xl border border-rose-300/25 bg-rose-500/5 p-5">
+      {pastDueSubscriptions.map((pastDue) => (
+        <section key={pastDue.id} className="mt-5 rounded-2xl border border-rose-300/25 bg-rose-500/5 p-5">
           <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
+            {/* flex-1 keeps the action beside the copy instead of wrapping oddly. */}
+            <div className="min-w-0 flex-1">
               <p className="text-xs font-bold uppercase tracking-[0.16em] text-rose-200">Payment past due</p>
-              <h2 className="mt-2 text-lg font-bold text-white">{pastDuePlan?.name ?? pastDueSubscription.planCode}</h2>
+              <h2 className="mt-2 text-lg font-bold text-white">{planName(pastDue.planCode)}</h2>
               <p className="mt-2 max-w-2xl text-sm leading-6 text-rose-100/80">
                 Paystack could not collect your latest renewal, so no paid benefits are active.
-                {pastDueSubscription.cancelAtPeriodEnd
+                {pastDue.cancelAtPeriodEnd
                   ? " Automatic renewal is already cancelled, so no further payment will be attempted."
                   : " Cancelling stops further payment attempts. It does not refund earlier payments and does not restore benefits."}
-                {pastDueSubscription.currentPeriodEnd === null
+                {pastDue.currentPeriodEnd === null
                   ? ""
-                  : <> Paid through <strong className="text-white">{new Date(pastDueSubscription.currentPeriodEnd).toLocaleDateString()}</strong>.</>}
+                  : <> Paid through <strong className="text-white">{new Date(pastDue.currentPeriodEnd).toLocaleDateString()}</strong>.</>}
               </p>
             </div>
             <div className="flex flex-col items-start gap-2 sm:items-end">
-              <button type="button" onClick={openCancelDialog} className="btn-glass border-rose-200/30 text-rose-100">
-                {pastDueSubscription.cancelAtPeriodEnd ? "Manage subscription" : "Cancel Subscription"}
-              </button>
-              <p className="max-w-xs text-xs leading-5 text-rose-100/60">
-                Cancellation is completed on Paystack. Nothing changes until their webhook confirms it.
-              </p>
+              {singleTarget?.id === pastDue.id ? (
+                <>
+                  <button type="button" onClick={() => openCancelDialog(pastDue.id)} className="btn-glass border-rose-200/30 text-rose-100">
+                    {pastDue.cancelAtPeriodEnd ? "Manage subscription" : "Cancel Subscription"}
+                  </button>
+                  <p className="max-w-xs text-xs leading-5 text-rose-100/60">
+                    Cancellation is completed on Paystack. Nothing changes until their webhook confirms it.
+                  </p>
+                </>
+              ) : (
+                <p className="max-w-xs text-xs leading-5 text-rose-100/60">
+                  {requiresSelection
+                    ? "Choose this subscription below to manage it."
+                    : "This subscription cannot be changed from HustleHub. Contact support if you need help."}
+                </p>
+              )}
             </div>
           </div>
         </section>
+      ))}
+
+      {requiresSelection && (
+        <section aria-labelledby="choose-subscription-heading" className="mt-5 rounded-2xl border border-white/10 bg-white/[0.045] p-5">
+          <p className="text-xs font-bold uppercase tracking-[0.16em] text-slate-500">Choose a subscription</p>
+          <h2 id="choose-subscription-heading" className="mt-2 text-lg font-bold text-white">
+            You have {eligibleSubscriptions.length} live subscriptions
+          </h2>
+          <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-400">
+            HustleHub will not choose one for you. Pick the subscription you want to manage and Paystack will open its
+            own page for that subscription only. Nothing changes until Paystack confirms the cancellation.
+          </p>
+          <ul className="mt-4 space-y-2">
+            {eligibleSubscriptions.map((row) => (
+              <li key={row.id} className="flex flex-col gap-3 rounded-xl border border-white/10 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <p className="text-sm font-semibold text-white">{planName(row.planCode)}</p>
+                  <p className="mt-1 text-xs leading-5 text-slate-400">
+                    {subscriptionStatusLabel(row.status)} · {row.currentPeriodEnd === null ? "Open-ended" : `paid through ${new Date(row.currentPeriodEnd).toLocaleDateString()}`}
+                    {row.createdAt === null ? "" : ` · started ${date(row.createdAt)}`}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {row.cancelAtPeriodEnd && (
+                    <span className="rounded-full border border-amber-200/25 bg-amber-300/10 px-3 py-1 text-xs font-semibold text-amber-100">Renewal cancelled</span>
+                  )}
+                  <button type="button" onClick={() => openCancelDialog(row.id)} className="btn-glass border-amber-200/30 text-amber-100">
+                    {row.cancelAtPeriodEnd ? "Manage subscription" : "Cancel Subscription"}
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
 
-      {lapsed && lapsed.id !== pastDueSubscription?.id && (
+      {lapsed && !pastDueSubscriptions.some((row) => row.id === lapsed.id) && (
         <section className="mt-5 rounded-2xl border border-white/10 bg-white/[0.035] p-5">
           <p className="text-xs font-bold uppercase tracking-[0.16em] text-slate-500">Latest subscription record</p>
           <div className="mt-2 flex flex-wrap items-center justify-between gap-3">
@@ -439,7 +497,7 @@ export default function BillingPage(): ReactElement {
 
       {cancelOpen && cancellationTarget !== null && (
         <CancelDialog
-          planName={(cancellationTarget.status === "past_due" ? pastDuePlan?.name : current?.name) ?? cancellationTarget.planCode}
+          planName={planName(cancellationTarget.planCode)}
           paidThrough={cancellationTarget.currentPeriodEnd}
           pastDue={cancellationTarget.status === "past_due"}
           busy={cancelling}
