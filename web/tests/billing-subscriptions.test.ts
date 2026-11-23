@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
 /**
@@ -15,6 +16,7 @@ const db = vi.hoisted(() => ({
     table: string;
     filters: Record<string, unknown>;
     orders: Array<{ column: string; ascending: boolean }>;
+    limit: number;
   }>,
 }));
 
@@ -31,7 +33,8 @@ vi.mock("../api/_paystack.mjs", async (importOriginal) => {
         const filters: Record<string, unknown> = {};
         const orders: Array<{ column: string; ascending: boolean }> = [];
         let limit = Number.POSITIVE_INFINITY;
-        db.queries.push({ table, filters, orders });
+        const query = { table, filters, orders, limit };
+        db.queries.push(query);
         const rows = () => {
           // Rows only exist for the subscription table in this stub; the
           // transaction and payout queries are irrelevant here.
@@ -66,6 +69,7 @@ vi.mock("../api/_paystack.mjs", async (importOriginal) => {
           },
           limit: (value: number) => {
             limit = value;
+            query.limit = value;
             return chain;
           },
           maybeSingle: async () => ({ data: rows()[0] ?? null, error: null }),
@@ -217,6 +221,52 @@ describe("GET /api/paystack/transactions liveSubscriptions", () => {
         "status",
       ]);
     }
+  });
+
+  test("returns every live row for a large but plausible account", async () => {
+    // 25 live rows used to be cut to 20 with no indication; none may be hidden.
+    db.subscriptions = Array.from({ length: 25 }, (_, index) => subscription({
+      id: `sub-${String(index).padStart(3, "0")}`,
+      created_at: new Date(Date.UTC(2026, 0, 1, 0, index)).toISOString(),
+    }));
+    const res = await callTransactions();
+    const rows = liveList(res.body);
+    expect(rows).toHaveLength(25);
+    expect(res.body?.liveSubscriptionsComplete).toBe(true);
+    // Newest first, so the oldest row is last rather than missing.
+    expect(rows[0]?.id).toBe("sub-024");
+    expect(rows[24]?.id).toBe("sub-000");
+    const liveQuery = db.queries.find((query) => query.table === "creator_subscriptions"
+      && Array.isArray(query.filters.status)
+      && query.filters.status.includes("past_due"));
+    // One row beyond the cap is requested so truncation can be detected.
+    expect(liveQuery?.limit).toBe(101);
+  });
+
+  test("marks the list incomplete instead of silently hiding rows beyond the cap", async () => {
+    db.subscriptions = Array.from({ length: 101 }, (_, index) => subscription({
+      id: `sub-${String(index).padStart(3, "0")}`,
+      created_at: new Date(Date.UTC(2026, 0, 1, 0, index)).toISOString(),
+    }));
+    const res = await callTransactions();
+    const rows = liveList(res.body);
+    expect(rows).toHaveLength(100);
+    expect(res.body?.liveSubscriptionsComplete).toBe(false);
+    // The oldest row is the one held back, and the response says so.
+    expect(rows[0]?.id).toBe("sub-100");
+    expect(rows[99]?.id).toBe("sub-001");
+    expect(rows.map((row) => row.id)).not.toContain("sub-000");
+  });
+
+  test("the billing page never claims a truncated list is complete", () => {
+    // The selection UI is rendered from a pure helper that is unit-tested
+    // above; this guard keeps the page wired to the completeness flag and its
+    // "not every subscription is listed" notice.
+    const page = readFileSync(new URL("../src/pages/BillingPage.tsx", import.meta.url), "utf8");
+    expect(page).toContain("liveSubscriptionsComplete");
+    expect(page).toContain("Not every live subscription is listed");
+    // The heading must not assert an exact count for an incomplete list.
+    expect(page).toContain("liveListIncomplete ? \"Choose a subscription from the list below\"");
   });
 
   test("scopes every lookup to the authenticated owner", async () => {

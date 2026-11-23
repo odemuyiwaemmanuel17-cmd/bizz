@@ -2,12 +2,11 @@ import { useEffect, useRef, useState, type ReactElement } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useAuth } from "../hooks/useAuth";
 import {
-  eligibleCancellationSubscriptions,
+  cancellationSelection,
   formatMinorAmount,
   getMonetizationOverview,
   isActiveSubscription,
   requestSubscriptionManageLink,
-  selectedCancellationSubscription,
   startPaystackCheckout,
   subscriptionStatusLabel,
   verifyPaystackPayment,
@@ -258,12 +257,15 @@ export default function BillingPage(): ReactElement {
   // Only an active or past-due live Paystack row may be sent to Paystack. A
   // past-due row is cancellable so the owner can stop further charges, but it
   // never counts as the current paid plan.
-  const eligibleSubscriptions = eligibleCancellationSubscriptions(data.liveSubscriptions);
-  // Exactly one live subscription needs no choice; several are listed so the
-  // owner picks one, and nothing is sent to Paystack until they do.
-  const singleTarget = eligibleSubscriptions.length === 1 ? eligibleSubscriptions[0] ?? null : null;
-  const requiresSelection = eligibleSubscriptions.length > 1;
-  const cancellationTarget = selectedCancellationSubscription(data.liveSubscriptions, selectedSubscriptionId);
+  const selection = cancellationSelection(data.liveSubscriptions, selectedSubscriptionId, data.liveSubscriptionsComplete);
+  const eligibleSubscriptions = selection.eligible;
+  // Exactly one live subscription in a complete list needs no choice; several
+  // rows — or an incomplete list — require the owner to pick, and nothing is
+  // sent to Paystack until they do.
+  const requiresSelection = selection.requiresSelection;
+  const singleTarget = requiresSelection ? null : eligibleSubscriptions[0] ?? null;
+  const cancellationTarget = selection.target;
+  const liveListIncomplete = data.liveSubscriptionsComplete === false;
   const pastDueSubscriptions = data.liveSubscriptions.filter((row) => row.status === "past_due");
   const planName = (planCode: string): string => data.plans.find((plan) => plan.code === planCode)?.name ?? planCode;
   const current = paidSubscription ? data.plans.find((plan) => plan.code === paidSubscription.planCode) : data.plans.find((plan) => plan.code === "free");
@@ -393,7 +395,7 @@ export default function BillingPage(): ReactElement {
                 </>
               ) : (
                 <p className="max-w-xs text-xs leading-5 text-rose-100/60">
-                  {requiresSelection
+                  {eligibleSubscriptions.some((row) => row.id === pastDue.id)
                     ? "Choose this subscription below to manage it."
                     : "This subscription cannot be changed from HustleHub. Contact support if you need help."}
                 </p>
@@ -403,11 +405,23 @@ export default function BillingPage(): ReactElement {
         </section>
       ))}
 
+      {liveListIncomplete && (
+        <section className="mt-5 rounded-2xl border border-amber-300/30 bg-amber-300/5 p-5">
+          <p className="text-xs font-bold uppercase tracking-[0.16em] text-amber-200">List limited</p>
+          <h2 className="mt-2 text-lg font-bold text-white">Not every live subscription is listed</h2>
+          <p className="mt-2 max-w-2xl text-sm leading-6 text-amber-100/80">
+            This account has more live subscriptions than HustleHub shows here, so the list below is only the most
+            recent of them and may be missing the one you need. Contact support before cancelling if your subscription
+            is not listed.
+          </p>
+        </section>
+      )}
+
       {requiresSelection && (
         <section aria-labelledby="choose-subscription-heading" className="mt-5 rounded-2xl border border-white/10 bg-white/[0.045] p-5">
           <p className="text-xs font-bold uppercase tracking-[0.16em] text-slate-500">Choose a subscription</p>
           <h2 id="choose-subscription-heading" className="mt-2 text-lg font-bold text-white">
-            You have {eligibleSubscriptions.length} live subscriptions
+            {liveListIncomplete ? "Choose a subscription from the list below" : `You have ${eligibleSubscriptions.length} live subscriptions`}
           </h2>
           <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-400">
             HustleHub will not choose one for you. Pick the subscription you want to manage and Paystack will open its

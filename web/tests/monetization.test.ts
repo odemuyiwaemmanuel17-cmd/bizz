@@ -1,10 +1,10 @@
 import { test } from "vitest";
 import assert from "node:assert/strict";
 import {
+  cancellationSelection,
   eligibleCancellationSubscriptions,
   formatMinorAmount,
   isActiveSubscription,
-  selectedCancellationSubscription,
   type CreatorSubscription,
 } from "../src/lib/monetization";
 
@@ -44,28 +44,41 @@ test("billing never offers a state that is not live or not server-approved", () 
   assert.deepEqual(eligibleCancellationSubscriptions([]), []);
 });
 
-test("a lone eligible subscription is manageable without a choice", () => {
+test("a lone eligible subscription in a complete list needs no choice", () => {
   const only = subscriptionRow({ id: "only" });
-  assert.equal(selectedCancellationSubscription([only], null), only);
-  // An unreachable id is ignored: the lone row is the one that exists.
-  assert.equal(selectedCancellationSubscription([only], "someone-elses-id"), only);
+  const selection = cancellationSelection([only], null);
+  assert.deepEqual(selection.eligible, [only]);
+  assert.equal(selection.requiresSelection, false);
+  assert.equal(selection.target, only);
+});
+
+test("a truncated list never treats its one visible row as the only one", () => {
+  const only = subscriptionRow({ id: "only" });
+  const selection = cancellationSelection([only], null, false);
+  // More live rows may exist beyond the response, so nothing is selected.
+  assert.equal(selection.requiresSelection, true);
+  assert.equal(selection.target, null);
+  // The owner can still choose the row that was returned.
+  assert.equal(cancellationSelection([only], "only", false).target, only);
 });
 
 test("two active subscriptions are never reduced to the newest row", () => {
   const newer = subscriptionRow({ id: "newer", createdAt: "2026-02-01T00:00:00.000Z" });
   const older = subscriptionRow({ id: "older", createdAt: "2026-01-01T00:00:00.000Z" });
   // Server order puts the newest first; nothing may be selected from it.
-  assert.equal(selectedCancellationSubscription([newer, older], null), null);
-  assert.equal(selectedCancellationSubscription([newer, older], "older"), older);
-  assert.equal(selectedCancellationSubscription([newer, older], "newer"), newer);
+  const selection = cancellationSelection([newer, older], null);
+  assert.equal(selection.requiresSelection, true);
+  assert.equal(selection.target, null);
+  assert.equal(cancellationSelection([newer, older], "older").target, older);
+  assert.equal(cancellationSelection([newer, older], "newer").target, newer);
 });
 
 test("an active and a past-due subscription both require an explicit choice", () => {
   const active = subscriptionRow({ id: "active" });
   const pastDue = subscriptionRow({ id: "due", status: "past_due" });
-  assert.equal(selectedCancellationSubscription([active, pastDue], null), null);
-  assert.equal(selectedCancellationSubscription([active, pastDue], "due"), pastDue);
-  assert.equal(selectedCancellationSubscription([active, pastDue], "active"), active);
+  assert.equal(cancellationSelection([active, pastDue], null).target, null);
+  assert.equal(cancellationSelection([active, pastDue], "due").target, pastDue);
+  assert.equal(cancellationSelection([active, pastDue], "active").target, active);
 });
 
 test("a selection outside the eligible list is refused, not coerced", () => {
@@ -74,9 +87,9 @@ test("a selection outside the eligible list is refused, not coerced", () => {
   const reconciliation = subscriptionRow({ id: "review", status: "needs_reconciliation" });
   const rows = [active, other, reconciliation];
   // A foreign id, an ineligible id and a blank selection all resolve to nothing.
-  assert.equal(selectedCancellationSubscription(rows, "not-mine"), null);
-  assert.equal(selectedCancellationSubscription(rows, "review"), null);
-  assert.equal(selectedCancellationSubscription(rows, "  "), null);
+  assert.equal(cancellationSelection(rows, "not-mine").target, null);
+  assert.equal(cancellationSelection(rows, "review").target, null);
+  assert.equal(cancellationSelection(rows, "  ").target, null);
   // Duplicate ids in the payload cannot create a silent default either.
-  assert.equal(selectedCancellationSubscription([active, active], "active"), active);
+  assert.equal(cancellationSelection([active, active], "active").target, active);
 });

@@ -99,6 +99,8 @@ export interface MonetizationOverview {
    * and the owner must choose one of them; no row is chosen automatically.
    */
   readonly liveSubscriptions: readonly CreatorSubscription[];
+  /** False when the account has more live subscriptions than were returned. */
+  readonly liveSubscriptionsComplete: boolean;
   readonly transactions: readonly MonetizationTransaction[];
   readonly promotionOrders: readonly PromotionOrderSummary[];
   readonly payouts: readonly CreatorPayoutSummary[];
@@ -148,6 +150,7 @@ interface PaymentHistoryResponse {
   readonly pendingCheckout: CreatorSubscription | null;
   readonly latestSubscription: CreatorSubscription | null;
   readonly liveSubscriptions: readonly CreatorSubscription[];
+  readonly liveSubscriptionsComplete: boolean;
   readonly transactions: Array<Record<string, unknown>>;
 }
 
@@ -181,22 +184,35 @@ export function eligibleCancellationSubscriptions(
   return live.filter((row) => row.cancellable === true && (row.status === "active" || row.status === "past_due"));
 }
 
+export interface CancellationSelection {
+  /** Live rows the server flagged cancellable, in the order it returned them. */
+  readonly eligible: readonly CreatorSubscription[];
+  /** True when the owner must pick a row rather than inherit a lone default. */
+  readonly requiresSelection: boolean;
+  /** The row a dialog may manage; null until the owner picks when required. */
+  readonly target: CreatorSubscription | null;
+}
+
 /**
- * The subscription a cancellation dialog may manage.
+ * Decides whether the billing UI may act on one subscription without asking.
  *
- * Exactly one eligible row needs no choice. With several eligible rows this
- * returns null until the owner picks one of their ids, so the newest row is
- * never managed implicitly; an id outside the eligible list resolves to null
- * just as the server would refuse it.
+ * Exactly one eligible row in a complete list needs no choice. Several rows
+ * always need one, and so does a single row in a truncated list: the server
+ * could not prove it is the only one, so the newest row is never managed
+ * implicitly. An id outside the eligible list resolves to null just as the
+ * server would refuse it.
  */
-export function selectedCancellationSubscription(
+export function cancellationSelection(
   live: readonly CreatorSubscription[],
   selectedId: string | null,
-): CreatorSubscription | null {
+  liveComplete = true,
+): CancellationSelection {
   const eligible = eligibleCancellationSubscriptions(live);
-  if (eligible.length === 1) return eligible[0] ?? null;
-  if (selectedId === null) return null;
-  return eligible.find((row) => row.id === selectedId) ?? null;
+  const requiresSelection = eligible.length > 1 || (!liveComplete && eligible.length === 1);
+  const target = requiresSelection
+    ? (selectedId === null ? null : eligible.find((row) => row.id === selectedId) ?? null)
+    : eligible[0] ?? null;
+  return { eligible, requiresSelection, target };
 }
 
 /** Mirrors has_monetization_entitlement: only active, unexpired rows count. */
@@ -287,6 +303,7 @@ export async function getMonetizationOverview(): Promise<MonetizationOverview> {
     pendingCheckout: history.pendingCheckout,
     latestSubscription: history.latestSubscription,
     liveSubscriptions: history.liveSubscriptions,
+    liveSubscriptionsComplete: history.liveSubscriptionsComplete,
     transactions: history.transactions.map((row) => ({
       id: String(row.id), transactionKind: String(row.transactionKind) as MonetizationTransaction["transactionKind"], status: String(row.status) as MonetizationTransaction["status"],
       amountCents: numberValue(row.amountCents), currency: String(row.currency), platformFeeCents: numberValue(row.platformFeeCents), creatorNetCents: numberValue(row.creatorNetCents), createdAt: String(row.createdAt),
@@ -312,6 +329,8 @@ export async function getPaymentHistory(): Promise<PaymentHistoryResponse> {
     liveSubscriptions: (Array.isArray(rawLive) ? rawLive : [])
       .map(mapSubscriptionRow)
       .filter((row): row is CreatorSubscription => row !== null),
+    // An older payload cannot vouch for completeness, so it is treated as complete.
+    liveSubscriptionsComplete: body.liveSubscriptionsComplete !== false,
     transactions: body.transactions.filter((row): row is Record<string, unknown> => row !== null && typeof row === "object"),
   };
 }

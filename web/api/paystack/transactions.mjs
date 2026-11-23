@@ -4,6 +4,14 @@ import { adminClient, authenticatedUser, isCancellableSubscription, json, method
 // only decide whether the UI may offer the Paystack cancellation flow.
 const SUBSCRIPTION_FIELDS = "id,plan_code,status,provider,provider_subscription_id,current_period_end,cancel_at_period_end,created_at";
 
+/**
+ * Defensive cap for the live-subscription list. A normal account has one live
+ * row; anything near this is an anomaly, but the list must never silently drop
+ * rows, so one extra row is fetched purely to detect truncation and the
+ * response says so. 100 is well under PostgREST's own default row cap.
+ */
+const LIVE_SUBSCRIPTION_LIMIT = 100;
+
 function mapSubscription(row) {
   if (!row) return null;
   return {
@@ -26,7 +34,7 @@ export default async function handler(request, response) {
     const expiry = await client.rpc("expire_due_creator_subscriptions");
     if (expiry.error) throw new Error(expiry.error.message);
     const nowIso = new Date().toISOString();
-    const [transactions, effective, pending, latest, manageable] = await Promise.all([
+    const [transactions, effective, pending, latest, live] = await Promise.all([
       client.from("payment_transactions").select("id,transaction_kind,status,amount_cents,currency,platform_fee_cents,creator_net_cents,provider,provider_reference,created_at,paid_at,failure_reason,reconciliation_reason").or(`buyer_id.eq.${user.id},creator_id.eq.${user.id}`).order("created_at", { ascending: false }).limit(50),
       client.from("creator_subscriptions").select(SUBSCRIPTION_FIELDS).eq("creator_id", user.id).eq("status", "active").or(`current_period_end.is.null,current_period_end.gt.${nowIso}`).order("created_at", { ascending: false }).limit(1).maybeSingle(),
       client.from("creator_subscriptions").select(SUBSCRIPTION_FIELDS).eq("creator_id", user.id).in("status", ["pending", "incomplete"]).order("created_at", { ascending: false }).limit(1).maybeSingle(),
@@ -35,12 +43,17 @@ export default async function handler(request, response) {
       // an id tiebreaker. Several live rows are returned so the owner can
       // choose one; the UI never picks the newest on their behalf. The
       // manage-link endpoint re-checks ownership and eligibility by id.
-      client.from("creator_subscriptions").select(SUBSCRIPTION_FIELDS).eq("creator_id", user.id).in("status", ["active", "past_due"]).order("created_at", { ascending: false }).order("id", { ascending: false }).limit(20),
+      //
+      // One row beyond the cap is fetched: if it exists the response is marked
+      // incomplete instead of quietly pretending the list is exhaustive.
+      client.from("creator_subscriptions").select(SUBSCRIPTION_FIELDS).eq("creator_id", user.id).in("status", ["active", "past_due"]).order("created_at", { ascending: false }).order("id", { ascending: false }).limit(LIVE_SUBSCRIPTION_LIMIT + 1),
     ]);
-    for (const result of [transactions, effective, pending, latest, manageable]) {
+    for (const result of [transactions, effective, pending, latest, live]) {
       if (result.error) throw new Error(result.error.message);
     }
-    const liveRows = Array.isArray(manageable.data) ? manageable.data : [];
+    const fetchedLiveRows = Array.isArray(live.data) ? live.data : [];
+    const liveRows = fetchedLiveRows.slice(0, LIVE_SUBSCRIPTION_LIMIT);
+    const liveSubscriptionsComplete = fetchedLiveRows.length <= LIVE_SUBSCRIPTION_LIMIT;
     return json(response, 200, {
       // Only a verified, unexpired, active subscription can be the current plan.
       subscription: mapSubscription(effective.data),
@@ -49,6 +62,8 @@ export default async function handler(request, response) {
       // code is included (flagged not cancellable) so the UI can explain why.
       // Provider codes never leave the server.
       liveSubscriptions: liveRows.map(mapSubscription),
+      // False when the account has more live rows than this response carries.
+      liveSubscriptionsComplete,
       // Unconfirmed checkout attempts are reported separately, never as a plan.
       pendingCheckout: mapSubscription(pending.data),
       // Latest record gives the UI an explicit label for cancelled / expired /
