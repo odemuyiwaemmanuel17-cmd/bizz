@@ -5,11 +5,12 @@ import {
   cancellationSelection,
   formatMinorAmount,
   getMonetizationOverview,
-  isActiveSubscription,
+  hasPaidAccess,
   requestSubscriptionManageLink,
   startPaystackCheckout,
   subscriptionStatusLabel,
   verifyPaystackPayment,
+  type CreatorSubscription,
   type MonetizationOverview,
   type MonetizationPlan,
 } from "../lib/monetization";
@@ -23,6 +24,18 @@ function label(value: string): string {
 
 function date(value: string | null): string {
   return value === null ? "an unknown date" : new Date(value).toLocaleString();
+}
+
+/**
+ * True when a past-due row is still inside the period the owner already paid
+ * for. Such a row keeps its benefits until this date; after it, none are
+ * active. The row itself stays `past_due` until Paystack disables it, so the
+ * owner can still stop further payment attempts.
+ */
+function paidPeriodRunning(subscription: CreatorSubscription): boolean {
+  if (subscription.currentPeriodEnd === null) return false;
+  const end = Date.parse(subscription.currentPeriodEnd);
+  return Number.isFinite(end) && end > Date.now();
 }
 
 function planAmount(plan: MonetizationPlan | null): string {
@@ -44,6 +57,10 @@ interface CancelDialogProps {
 
 function CancelDialog({ planName, paidThrough, pastDue, busy, error, onKeep, onContinue }: CancelDialogProps): ReactElement {
   const keepRef = useRef<HTMLButtonElement>(null);
+  // A failed renewal does not cancel the period already paid for, so the copy
+  // must promise exactly the access the entitlement rules still grant.
+  const paidThroughDate = paidThrough === null ? null : Date.parse(paidThrough);
+  const paidThroughActive = paidThroughDate !== null && Number.isFinite(paidThroughDate) && paidThroughDate > Date.now();
 
   useEffect(() => {
     keepRef.current?.focus();
@@ -71,10 +88,18 @@ function CancelDialog({ planName, paidThrough, pastDue, busy, error, onKeep, onC
       <div className="glass w-full max-w-lg rounded-t-3xl p-6 sm:rounded-3xl sm:p-8">
         <h2 id="cancel-subscription-title" className="text-xl font-bold text-white">Cancel your subscription?</h2>
         <div id="cancel-subscription-body" className="mt-3 space-y-3 text-sm leading-6 text-slate-300">
-          {pastDue ? (
+          {pastDue && paidThroughActive ? (
             <p>
               You will stop further automatic payment attempts for <strong className="text-white">{planName}</strong>.
-              Your subscription is past due, so no paid benefits are active now, and cancelling does not restore them.
+              Your latest renewal failed, but this period is already paid, so your benefits stay available until
+              {" "}<strong className="text-white">{paidThrough === null ? "the end of the period" : new Date(paidThrough).toLocaleDateString()}</strong>.
+              Cancelling does not refund earlier payments.
+            </p>
+          ) : pastDue ? (
+            <p>
+              You will stop further automatic payment attempts for <strong className="text-white">{planName}</strong>.
+              Your subscription is past due and its paid period has ended, so no paid benefits are active now,
+              and cancelling does not restore them.
             </p>
           ) : (
             <p>
@@ -253,10 +278,11 @@ export default function BillingPage(): ReactElement {
   if (error && !data) return <main className="mx-auto max-w-3xl px-4 pb-20 pt-32"><p role="alert" className="rounded-xl border border-rose-400/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-100">{error}</p></main>;
   if (!data) return <main className="mx-auto max-w-3xl px-4 pb-20 pt-32"><p className="text-slate-400">Billing is unavailable.</p></main>;
 
-  const paidSubscription = isActiveSubscription(data.subscription) ? data.subscription : null;
+  // Active or a failed renewal still inside its paid-through period.
+  const paidSubscription = hasPaidAccess(data.subscription) ? data.subscription : null;
   // Only an active or past-due live Paystack row may be sent to Paystack. A
-  // past-due row is cancellable so the owner can stop further charges, but it
-  // never counts as the current paid plan.
+  // failed renewal stays manageable after its paid-through date, but it only
+  // counts as the current plan while that period is still running.
   const selection = cancellationSelection(data.liveSubscriptions, selectedSubscriptionId, data.liveSubscriptionsComplete);
   const eligibleSubscriptions = selection.eligible;
   // Exactly one live subscription in a complete list needs no choice; several
@@ -271,7 +297,7 @@ export default function BillingPage(): ReactElement {
   const current = paidSubscription ? data.plans.find((plan) => plan.code === paidSubscription.planCode) : data.plans.find((plan) => plan.code === "free");
   const pendingPlan = data.pendingCheckout ? data.plans.find((plan) => plan.code === data.pendingCheckout?.planCode) : null;
   const lapsed = data.latestSubscription !== null
-    && !isActiveSubscription(data.latestSubscription)
+    && !hasPaidAccess(data.latestSubscription)
     && data.latestSubscription.id !== data.pendingCheckout?.id
     && ["cancelled", "expired", "past_due", "needs_reconciliation", "incomplete"].includes(data.latestSubscription.status)
     ? data.latestSubscription
@@ -307,7 +333,9 @@ export default function BillingPage(): ReactElement {
             <h2 className="text-3xl font-black text-white">{current?.name ?? "Free"}</h2>
             <p className="mt-2 text-sm text-slate-400">
               {paidSubscription
-                ? `${subscriptionStatusLabel(paidSubscription.status)} subscription · confirmed by Paystack`
+                ? paidSubscription.status === "past_due"
+                  ? "Latest renewal failed · confirmed by Paystack. Access continues to the paid-through date."
+                  : `${subscriptionStatusLabel(paidSubscription.status)} subscription · confirmed by Paystack`
                 : "Free access is active by default."}
             </p>
             {paidSubscription && (
@@ -325,8 +353,14 @@ export default function BillingPage(): ReactElement {
                   <dd className="text-slate-200">{paidSubscription.currentPeriodEnd === null ? "Open-ended" : new Date(paidSubscription.currentPeriodEnd).toLocaleDateString()}</dd>
                 </div>
                 <div className="flex justify-between gap-4 sm:block">
-                  <dt className="text-slate-500">{paidSubscription.cancelAtPeriodEnd ? "Ends" : "Next renewal"}</dt>
-                  <dd className="text-slate-200">{paidSubscription.currentPeriodEnd === null ? "Not scheduled" : new Date(paidSubscription.currentPeriodEnd).toLocaleDateString()}</dd>
+                  <dt className="text-slate-500">
+                    {paidSubscription.status === "past_due" ? "Latest renewal" : paidSubscription.cancelAtPeriodEnd ? "Ends" : "Next renewal"}
+                  </dt>
+                  <dd className="text-slate-200">
+                    {paidSubscription.status === "past_due"
+                      ? "Failed — no further renewal will be taken until it is paid"
+                      : paidSubscription.currentPeriodEnd === null ? "Not scheduled" : new Date(paidSubscription.currentPeriodEnd).toLocaleDateString()}
+                  </dd>
                 </div>
               </dl>
             )}
@@ -374,13 +408,22 @@ export default function BillingPage(): ReactElement {
               <p className="text-xs font-bold uppercase tracking-[0.16em] text-rose-200">Payment past due</p>
               <h2 className="mt-2 text-lg font-bold text-white">{planName(pastDue.planCode)}</h2>
               <p className="mt-2 max-w-2xl text-sm leading-6 text-rose-100/80">
-                Paystack could not collect your latest renewal, so no paid benefits are active.
+                {paidPeriodRunning(pastDue) ? (
+                  <>
+                    Paystack could not collect your latest renewal, but this period is already paid through{" "}
+                    <strong className="text-white">{new Date(pastDue.currentPeriodEnd as string).toLocaleDateString()}</strong>,
+                    so your benefits stay active until then.
+                  </>
+                ) : (
+                  <>
+                    Paystack could not collect your latest renewal and your paid period ended
+                    {pastDue.currentPeriodEnd === null ? "" : <> on <strong className="text-white">{new Date(pastDue.currentPeriodEnd).toLocaleDateString()}</strong></>},
+                    so no paid benefits are active.
+                  </>
+                )}
                 {pastDue.cancelAtPeriodEnd
                   ? " Automatic renewal is already cancelled, so no further payment will be attempted."
                   : " Cancelling stops further payment attempts. It does not refund earlier payments and does not restore benefits."}
-                {pastDue.currentPeriodEnd === null
-                  ? ""
-                  : <> Paid through <strong className="text-white">{new Date(pastDue.currentPeriodEnd).toLocaleDateString()}</strong>.</>}
               </p>
             </div>
             <div className="flex flex-col items-start gap-2 sm:items-end">
@@ -476,7 +519,9 @@ export default function BillingPage(): ReactElement {
                 <span className="text-xs text-slate-500"> / {plan.billingInterval}</span>
               </p>
               {plan.code === paidSubscription?.planCode ? (
-                <p className="mt-5 text-sm font-semibold text-emerald-200">Current plan — active until it expires</p>
+                <p className={paidSubscription.status === "past_due" ? "mt-5 text-sm font-semibold text-rose-200" : "mt-5 text-sm font-semibold text-emerald-200"}>
+                  {paidSubscription.status === "past_due" ? "Current plan — payment failed, access until the paid-through date" : "Current plan — active until it expires"}
+                </p>
               ) : (
                 <button type="button" disabled={busy !== null} onClick={() => void upgrade(plan)} className="btn-primary mt-5 disabled:opacity-50">
                   {busy === plan.code ? "Opening Paystack…" : "Upgrade"}

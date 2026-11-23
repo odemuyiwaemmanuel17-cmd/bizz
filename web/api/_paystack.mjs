@@ -273,12 +273,21 @@ export function selectCheckoutAction({ pending, planCode }) {
 /* Entitlement rules (mirror of has_monetization_entitlement)          */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Mirrors has_monetization_entitlement as of phase 19: a paid-through period
+ * grants access whether the row is `active` or its latest renewal failed
+ * (`past_due`), and nothing beyond that date ever does. An open-ended row is
+ * trusted only while it is `active`, and an unprovable date fails closed for a
+ * failed renewal.
+ */
 export function isEntitled(subscription, now = Date.now()) {
-  if (!subscription || subscription.status !== "active") return false;
+  if (!subscription || typeof subscription !== "object") return false;
+  const status = subscription.status;
+  if (status !== "active" && status !== "past_due") return false;
   const end = subscription.current_period_end ?? subscription.currentPeriodEnd ?? null;
-  if (end === null || end === undefined || end === "") return true;
+  if (end === null || end === undefined || end === "") return status === "active";
   const parsed = Date.parse(end);
-  return Number.isFinite(parsed) ? parsed > now : true;
+  return Number.isFinite(parsed) ? parsed > now : status === "active";
 }
 
 /* ------------------------------------------------------------------ */
@@ -294,21 +303,22 @@ export function isEntitled(subscription, now = Date.now()) {
 const MANAGEABLE_SUBSCRIPTION_STATUSES = new Set(["active", "past_due"]);
 
 /**
- * Single source of truth for "can this subscription be managed/cancelled?".
- * Mirrors has_monetization_entitlement: only a real Paystack subscription
- * inside its paid period qualifies, so a lapsed or unlinked row can never be
- * handed to the provider.
+ * Single source of truth for "can this subscription be handed to Paystack?"
+ *
+ * Billing management is deliberately decoupled from paid entitlement. The
+ * paid-through date is NOT part of this check: after a failed renewal Paystack
+ * may keep retrying the charge, and phase 19 keeps such a row `past_due`
+ * instead of expiring it precisely so the owner can still stop those attempts.
+ * Expired and cancelled rows are excluded because the provider subscription is
+ * already gone; pending, incomplete and reconciliation rows because they are
+ * not a verified provider subscription.
  */
-export function isCancellableSubscription(subscription, now = Date.now()) {
+export function isCancellableSubscription(subscription) {
   if (!subscription || typeof subscription !== "object") return false;
   if (!MANAGEABLE_SUBSCRIPTION_STATUSES.has(String(subscription.status ?? ""))) return false;
   if (subscription.provider !== "paystack") return false;
   const code = subscription.provider_subscription_id;
-  if (typeof code !== "string" || code.trim().length === 0) return false;
-  const end = subscription.current_period_end ?? null;
-  if (end === null || end === undefined || end === "") return true;
-  const parsed = Date.parse(end);
-  return Number.isFinite(parsed) ? parsed > now : false;
+  return typeof code === "string" && code.trim().length > 0;
 }
 
 const PAYSTACK_MANAGEMENT_HOSTS = Object.freeze(["paystack.com", "paystack.co"]);

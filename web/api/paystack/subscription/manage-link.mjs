@@ -27,10 +27,10 @@ const NOT_CANCELLABLE_MESSAGES = Object.freeze({
 
 /**
  * Explains why a loaded row is not cancellable. The reason must match the real
- * cause: a lapsed paid period is not the same as a missing provider code, and
- * telling the user the wrong one sends them to support for no reason.
+ * cause: a terminal subscription is not the same as a missing provider code,
+ * and telling the user the wrong one sends them to support for no reason.
  */
-function explain(row, now) {
+function explain(row) {
   if (row.status === "pending" || row.status === "incomplete" || row.status === "needs_reconciliation") {
     return NOT_CANCELLABLE_MESSAGES[row.status];
   }
@@ -43,12 +43,10 @@ function explain(row, now) {
   if (typeof row.provider_subscription_id !== "string" || row.provider_subscription_id.trim().length === 0) {
     return "This subscription has no Paystack subscription code, so it cannot be managed on Paystack.";
   }
-  if (typeof row.current_period_end === "string" && row.current_period_end.length > 0) {
-    const end = Date.parse(row.current_period_end);
-    if (!Number.isFinite(end) || end <= now) {
-      return "This subscription's paid period has already ended, so there is nothing left to cancel.";
-    }
-  }
+  // A lapsed paid period is not a reason to refuse: after a failed renewal the
+  // provider may still retry the charge, so the owner must still reach it. Only
+  // a terminal row (cancelled/expired) or an unlinked row stops us, and those
+  // are explained above.
   return "This subscription cannot be cancelled from HustleHub.";
 }
 
@@ -109,17 +107,17 @@ async function loadLatestSubscription(client, userId) {
  * live Paystack subscription is managed; several eligible rows are refused so
  * the account owner chooses, and none is explained with the real reason.
  */
-async function resolveSubscription(client, userId, requestedId, now) {
+async function resolveSubscription(client, userId, requestedId) {
   if (requestedId !== null) {
     const subscription = await loadRequestedSubscription(client, userId, requestedId);
     // Another account's subscription is indistinguishable from a missing one.
     if (subscription === null) return { subscription: null, status: 404 };
-    if (!isCancellableSubscription(subscription, now)) return { subscription, status: 409, reason: explain(subscription, now) };
+    if (!isCancellableSubscription(subscription)) return { subscription, status: 409, reason: explain(subscription) };
     return { subscription, status: 200 };
   }
 
   const live = await loadLiveSubscriptions(client, userId);
-  const eligible = live.filter((row) => isCancellableSubscription(row, now));
+  const eligible = live.filter((row) => isCancellableSubscription(row));
   if (eligible.length > 1) {
     return {
       subscription: null,
@@ -133,7 +131,7 @@ async function resolveSubscription(client, userId, requestedId, now) {
   // Nothing manageable: explain the most relevant live row, else the newest row.
   const row = live[0] ?? (await loadLatestSubscription(client, userId));
   if (row === null) return { subscription: null, status: 404 };
-  return { subscription: row, status: 409, reason: explain(row, now) };
+  return { subscription: row, status: 409, reason: explain(row) };
 }
 
 export default async function handler(request, response) {
@@ -150,8 +148,7 @@ export default async function handler(request, response) {
     }
     const requestedId = typeof rawId === "string" && rawId.trim().length > 0 ? rawId.trim() : null;
 
-    const now = Date.now();
-    const resolved = await resolveSubscription(client, user.id, requestedId, now);
+    const resolved = await resolveSubscription(client, user.id, requestedId);
     if (resolved.status === 404) {
       throw new CheckoutError("No cancellable subscription was found for this account.", 404, "subscription_not_found");
     }

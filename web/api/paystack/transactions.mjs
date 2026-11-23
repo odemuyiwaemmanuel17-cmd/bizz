@@ -36,7 +36,11 @@ export default async function handler(request, response) {
     const nowIso = new Date().toISOString();
     const [transactions, effective, pending, latest, live] = await Promise.all([
       client.from("payment_transactions").select("id,transaction_kind,status,amount_cents,currency,platform_fee_cents,creator_net_cents,provider,provider_reference,created_at,paid_at,failure_reason,reconciliation_reason").or(`buyer_id.eq.${user.id},creator_id.eq.${user.id}`).order("created_at", { ascending: false }).limit(50),
-      client.from("creator_subscriptions").select(SUBSCRIPTION_FIELDS).eq("creator_id", user.id).eq("status", "active").or(`current_period_end.is.null,current_period_end.gt.${nowIso}`).order("created_at", { ascending: false }).limit(1).maybeSingle(),
+      // The current plan may be `active` or a failed renewal (`past_due`) that
+      // is still inside its paid-through period; a past-due row never counts
+      // beyond that date, and an open-ended row only counts while active.
+      // `active` sorts first so a confirmed plan wins when both rows qualify.
+      client.from("creator_subscriptions").select(SUBSCRIPTION_FIELDS).eq("creator_id", user.id).in("status", ["active", "past_due"]).or(`and(status.eq.active,current_period_end.is.null),current_period_end.gt.${nowIso}`).order("status", { ascending: true }).order("created_at", { ascending: false }).limit(1).maybeSingle(),
       client.from("creator_subscriptions").select(SUBSCRIPTION_FIELDS).eq("creator_id", user.id).in("status", ["pending", "incomplete"]).order("created_at", { ascending: false }).limit(1).maybeSingle(),
       client.from("creator_subscriptions").select(SUBSCRIPTION_FIELDS).eq("creator_id", user.id).order("created_at", { ascending: false }).order("id", { ascending: false }).limit(1).maybeSingle(),
       // Every live (active or past-due) row for this owner, newest first with

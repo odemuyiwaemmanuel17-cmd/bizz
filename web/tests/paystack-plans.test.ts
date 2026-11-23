@@ -94,6 +94,20 @@ test("pending, failed, cancelled, expired and unreconciled subscriptions grant n
   expect(isEntitled({ status: "active", current_period_end: null })).toBe(true);
 });
 
+/* 5b ----------------------------------------------------------------- */
+test("a failed renewal keeps paid access only until the paid-through date", () => {
+  const now = Date.parse("2026-05-01T00:00:00.000Z");
+  const pastDue = (end: string | null) => isEntitled({ status: "past_due", current_period_end: end }, now);
+  expect(pastDue("2026-05-02T00:00:00.000Z")).toBe(true);
+  // Exactly at the paid-through instant nothing is granted any more.
+  expect(pastDue("2026-05-01T00:00:00.000Z")).toBe(false);
+  expect(pastDue("2026-04-30T00:00:00.000Z")).toBe(false);
+  // An open-ended failed renewal must never grant access indefinitely.
+  expect(pastDue(null)).toBe(false);
+  // A cancellation scheduled for the period end does not shorten it.
+  expect(isEntitled({ status: "past_due", current_period_end: "2026-05-02T00:00:00.000Z", cancel_at_period_end: true }, now)).toBe(true);
+});
+
 /* 6 ------------------------------------------------------------------ */
 test("invalid webhook signatures never reach the database", async () => {
   const event = { id: "evt_1", event: "charge.success", data: { reference: "hustlehub_subscription_reference", status: "success", amount: 350000, currency: "NGN" } };

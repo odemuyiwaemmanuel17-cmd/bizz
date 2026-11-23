@@ -149,6 +149,7 @@ describe("GET /api/paystack/transactions liveSubscriptions", () => {
     expect(liveList(res.body).map((row) => row.id)).toEqual(["newer", "older"]);
     // The owner is the only filter that decides which rows are visible.
     const liveQuery = db.queries.find((query) => query.table === "creator_subscriptions"
+      && query.limit === 101
       && Array.isArray(query.filters.status)
       && query.filters.status.includes("active")
       && query.filters.status.includes("past_due"));
@@ -173,6 +174,30 @@ describe("GET /api/paystack/transactions liveSubscriptions", () => {
     expect(rows.find((row) => row.id === "due")?.cancelAtPeriodEnd).toBe(true);
     // A past-due row never becomes the current paid plan; the active row does.
     expect((res.body?.subscription as Record<string, unknown> | undefined)?.id).toBe("active");
+  });
+
+  test("a paid-through past-due row can be the current plan, but active wins", async () => {
+    db.subscriptions = [
+      subscription({ id: "active", created_at: "2026-01-01T00:00:00.000Z" }),
+      subscription({ id: "due", status: "past_due", created_at: "2026-02-01T00:00:00.000Z" }),
+    ];
+    const res = await callTransactions();
+    // A confirmed plan is ordered first, so a failed renewal is never chosen
+    // for the current-plan card just because it is newer.
+    expect((res.body?.subscription as Record<string, unknown> | undefined)?.id).toBe("active");
+    const effective = db.queries.find((query) => query.table === "creator_subscriptions"
+      && query.limit === 1
+      && Array.isArray(query.filters.status));
+    expect(effective?.filters.status).toEqual(["active", "past_due"]);
+    expect(effective?.orders).toEqual([
+      { column: "status", ascending: true },
+      { column: "created_at", ascending: false },
+    ]);
+
+    // A failed renewal on its own still represents the paid plan it kept.
+    db.subscriptions = [subscription({ id: "due-only", status: "past_due" })];
+    const second = await callTransactions();
+    expect((second.body?.subscription as Record<string, unknown> | undefined)?.id).toBe("due-only");
   });
 
   test("a single live row is the only entry in the list", async () => {
@@ -237,10 +262,11 @@ describe("GET /api/paystack/transactions liveSubscriptions", () => {
     expect(rows[0]?.id).toBe("sub-024");
     expect(rows[24]?.id).toBe("sub-000");
     const liveQuery = db.queries.find((query) => query.table === "creator_subscriptions"
+      && query.limit === 101
       && Array.isArray(query.filters.status)
       && query.filters.status.includes("past_due"));
     // One row beyond the cap is requested so truncation can be detected.
-    expect(liveQuery?.limit).toBe(101);
+    expect(liveQuery).toBeDefined();
   });
 
   test("marks the list incomplete instead of silently hiding rows beyond the cap", async () => {

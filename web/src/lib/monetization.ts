@@ -215,12 +215,17 @@ export function cancellationSelection(
   return { eligible, requiresSelection, target };
 }
 
-/** Mirrors has_monetization_entitlement: only active, unexpired rows count. */
-export function isActiveSubscription(subscription: CreatorSubscription | null, now = Date.now()): boolean {
-  if (subscription === null || subscription.status !== "active") return false;
-  if (subscription.currentPeriodEnd === null) return true;
+/**
+ * Mirrors has_monetization_entitlement as of phase 19: the paid-through period
+ * grants access whether the row is active or its latest renewal failed
+ * (past_due), and nothing beyond that date does. An open-ended row counts only
+ * while it is active.
+ */
+export function hasPaidAccess(subscription: CreatorSubscription | null, now = Date.now()): boolean {
+  if (subscription === null || (subscription.status !== "active" && subscription.status !== "past_due")) return false;
+  if (subscription.currentPeriodEnd === null) return subscription.status === "active";
   const end = Date.parse(subscription.currentPeriodEnd);
-  return Number.isFinite(end) ? end > now : true;
+  return Number.isFinite(end) ? end > now : subscription.status === "active";
 }
 
 function mapSubscriptionRow(row: unknown): CreatorSubscription | null {

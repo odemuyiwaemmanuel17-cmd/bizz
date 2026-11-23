@@ -3,8 +3,6 @@ import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { assertPaystackManageLink, ingestWebhook, isCancellableSubscription } from "../api/_paystack.mjs";
 
-const NOW = Date.parse("2026-05-01T00:00:00.000Z");
-
 function subscription(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     id: "11111111-1111-1111-1111-111111111111",
@@ -19,41 +17,44 @@ function subscription(overrides: Record<string, unknown> = {}): Record<string, u
 }
 
 describe("isCancellableSubscription", () => {
-  test("accepts an active Paystack subscription inside its paid period", () => {
-    expect(isCancellableSubscription(subscription(), NOW)).toBe(true);
-    expect(isCancellableSubscription(subscription({ cancel_at_period_end: true }), NOW)).toBe(true);
+  test("accepts an active Paystack subscription", () => {
+    expect(isCancellableSubscription(subscription())).toBe(true);
+    expect(isCancellableSubscription(subscription({ cancel_at_period_end: true }))).toBe(true);
   });
 
   test("accepts a past-due subscription so the user can stop further charges", () => {
-    expect(isCancellableSubscription(subscription({ status: "past_due" }), NOW)).toBe(true);
+    expect(isCancellableSubscription(subscription({ status: "past_due" }))).toBe(true);
   });
 
-  test("rejects every state that is not a live paid subscription", () => {
+  test("still manages a failed renewal after the paid-through date", () => {
+    // Regression guard: time-based expiry used to make this row unmanageable,
+    // so the owner of a failed renewal could not stop Paystack retrying it.
+    expect(isCancellableSubscription(subscription({ status: "past_due", current_period_end: "2026-04-01T00:00:00.000Z" }))).toBe(true);
+    expect(isCancellableSubscription(subscription({ status: "active", current_period_end: "2026-04-01T00:00:00.000Z" }))).toBe(true);
+    expect(isCancellableSubscription(subscription({ status: "past_due", current_period_end: "not-a-date" }))).toBe(true);
+  });
+
+  test("rejects every state that is not a live provider subscription", () => {
     for (const status of ["pending", "incomplete", "needs_reconciliation", "cancelled", "expired"]) {
-      expect(isCancellableSubscription(subscription({ status }), NOW)).toBe(false);
+      expect(isCancellableSubscription(subscription({ status }))).toBe(false);
     }
   });
 
   test("rejects subscriptions without a real Paystack subscription code", () => {
-    expect(isCancellableSubscription(subscription({ provider: null }), NOW)).toBe(false);
-    expect(isCancellableSubscription(subscription({ provider: "stripe" }), NOW)).toBe(false);
-    expect(isCancellableSubscription(subscription({ provider_subscription_id: null }), NOW)).toBe(false);
-    expect(isCancellableSubscription(subscription({ provider_subscription_id: "   " }), NOW)).toBe(false);
-  });
-
-  test("rejects a subscription whose paid period has already ended", () => {
-    expect(isCancellableSubscription(subscription({ current_period_end: "2026-04-01T00:00:00.000Z" }), NOW)).toBe(false);
-    expect(isCancellableSubscription(subscription({ current_period_end: "not-a-date" }), NOW)).toBe(false);
+    expect(isCancellableSubscription(subscription({ provider: null }))).toBe(false);
+    expect(isCancellableSubscription(subscription({ provider: "stripe" }))).toBe(false);
+    expect(isCancellableSubscription(subscription({ provider_subscription_id: null }))).toBe(false);
+    expect(isCancellableSubscription(subscription({ provider_subscription_id: "   " }))).toBe(false);
   });
 
   test("accepts an open-ended paid subscription", () => {
-    expect(isCancellableSubscription(subscription({ current_period_end: null }), NOW)).toBe(true);
-    expect(isCancellableSubscription(subscription({ current_period_end: undefined }), NOW)).toBe(true);
+    expect(isCancellableSubscription(subscription({ current_period_end: null }))).toBe(true);
+    expect(isCancellableSubscription(subscription({ current_period_end: undefined }))).toBe(true);
   });
 
   test("rejects missing rows", () => {
-    expect(isCancellableSubscription(null, NOW)).toBe(false);
-    expect(isCancellableSubscription(undefined, NOW)).toBe(false);
+    expect(isCancellableSubscription(null)).toBe(false);
+    expect(isCancellableSubscription(undefined)).toBe(false);
   });
 });
 
@@ -257,11 +258,12 @@ describe("POST /api/paystack/subscription/manage-link", () => {
     }
   });
 
-  test("explains a lapsed paid period instead of blaming a missing code", async () => {
-    db.rows = [subscription({ creator_id: "user-a", current_period_end: "2020-01-01T00:00:00.000Z" })];
+  test("opens Paystack for a failed renewal whose paid period already ended", async () => {
+    db.rows = [subscription({ creator_id: "user-a", status: "past_due", current_period_end: "2020-01-01T00:00:00.000Z" })];
     const res = await callManageLink();
-    expect(res.statusCode).toBe(409);
-    expect(String(res.body?.error)).toMatch(/paid period has already ended/i);
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toEqual({ managementUrl: "https://paystack.com/manage/abc", alreadyScheduledForCancellation: false });
+    expect(db.providerCalls).toBe(1);
   });
 
   test("reports a Paystack failure without marking anything cancelled", async () => {
@@ -307,11 +309,12 @@ describe("POST /api/paystack/subscription/manage-link", () => {
     expect(res.body?.alreadyScheduledForCancellation).toBe(true);
   });
 
-  test("refuses a past-due subscription whose paid period is over", async () => {
-    db.rows = [subscription({ creator_id: "user-a", status: "past_due", current_period_end: "2020-01-01T00:00:00.000Z" })];
-    const res = await callManageLink();
+  test("explains a subscription the provider has already ended", async () => {
+    db.rows = [subscription({ creator_id: "user-a", status: "expired", current_period_end: "2020-01-01T00:00:00.000Z" })];
+    const res = await callManageLink({ body: { subscriptionId: "11111111-1111-1111-1111-111111111111" } });
     expect(res.statusCode).toBe(409);
     expect(res.body?.code).toBe("subscription_not_cancellable");
+    expect(String(res.body?.error)).toMatch(/already ended/i);
     expect(db.providerCalls).toBe(0);
   });
 
@@ -557,5 +560,102 @@ describe("phase18 cancellation lifecycle migration", () => {
     expect(lifecycleSql).not.toMatch(/drop constraint/i);
     // Plans are joined for verification only; no plan, price or code is written.
     expect(lifecycleSql).not.toMatch(/(update|insert into|delete from) public\.monetization_plans/i);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Phase 19 past-due contract (static, no SQL is executed)             */
+/* ------------------------------------------------------------------ */
+
+const pastDueSql = readFileSync(
+  new URL("../../supabase/phase19-past-due-cancellation-lifecycle-migration.sql", import.meta.url),
+  "utf8",
+);
+
+function pastDueSection(startMarker: string, endMarker: string): string {
+  const start = pastDueSql.indexOf(startMarker);
+  expect(start).toBeGreaterThan(-1);
+  const end = pastDueSql.indexOf(endMarker, start);
+  expect(end).toBeGreaterThan(start);
+  return pastDueSql.slice(start, end);
+}
+
+describe("phase19 past-due migration", () => {
+  test("time-based expiry never ends a past-due provider subscription", () => {
+    const expiry = pastDueSection(
+      "create or replace function public.expire_due_creator_subscriptions()",
+      "create or replace function public.process_paystack_event(",
+    );
+    // The regression: a failed renewal used to be expired on the next billing
+    // page load, which made it impossible to stop at Paystack.
+    expect(expiry).toContain("and not (");
+    expect(expiry).toContain("status = 'past_due'");
+    expect(expiry).toContain("provider = 'paystack'");
+    expect(expiry).toContain("nullif(trim(provider_subscription_id), '') is not null");
+    // Rows with nothing left to manage are still expired by time.
+    expect(expiry).toMatch(/set status = 'expired', updated_at = now()/);
+    expect(expiry).toContain("and current_period_end <= now()");
+  });
+
+  test("a failed renewal keeps paid access only until the paid-through date", () => {
+    const entitlement = pastDueSection(
+      "create or replace function public.has_monetization_entitlement",
+      "revoke all on function public.has_monetization_entitlement",
+    );
+    expect(entitlement).toContain("and s.status in ('active', 'past_due')");
+    expect(entitlement).toContain("and (s.current_period_end is null or s.current_period_end > now())");
+    // An open-ended past-due row must never grant access indefinitely.
+    expect(entitlement).toContain("and (s.status = 'active' or s.current_period_end is not null)");
+    // Nothing is granted to review, pending or terminal rows.
+    expect(entitlement).not.toContain("needs_reconciliation");
+  });
+
+  test("a stale failed-charge event cannot demote a paid subscription", () => {
+    const failure = pastDueSection(
+      "if p_event_type in ('invoice.payment_failed', 'charge.failed') then",
+      "Subscription lifecycle: exact subscription code only",
+    );
+    // The provider timestamp is compared with the last verified payment...
+    expect(failure).toContain("nullif(p_payload #>> '{data,created_at}', '')::timestamptz");
+    expect(failure).toContain("and (failure_at is null or last_payment_at is null or last_payment_at <= failure_at)");
+    // ...and the transition is still guarded by the state it expects, so a
+    // duplicate failure changes nothing.
+    expect(failure).toContain("and status = 'active'");
+    // A failed charge never extends, shortens or rewrites the paid period.
+    expect(failure).not.toContain("current_period_end =");
+  });
+
+  test("provider confirmation still ends the subscription and its management", () => {
+    // subscription.disable remains the only terminal transition, and it covers
+    // the past-due row that this migration deliberately keeps manageable.
+    expect(pastDueSql).toContain("set status = 'expired', cancel_at_period_end = true");
+    expect(pastDueSql).toContain("and status in ('active', 'past_due', 'cancelled')");
+    // subscription.not_renew still only schedules the end of the period.
+    expect(pastDueSql).toContain("set cancel_at_period_end = true, updated_at = now()");
+  });
+
+  test("duplicate deliveries are rejected before any row is touched", () => {
+    const handler = pastDueSection(
+      "create or replace function public.process_paystack_event(",
+      "notify pgrst, 'reload schema';",
+    );
+    const duplicateReturn = handler.indexOf("jsonb_build_object('duplicate', true)");
+    const firstMutation = handler.indexOf("update public.creator_subscriptions");
+    expect(duplicateReturn).toBeGreaterThan(-1);
+    expect(handler).toContain("on conflict (provider, provider_event_id) do nothing");
+    expect(firstMutation).toBeGreaterThan(-1);
+    expect(duplicateReturn).toBeLessThan(firstMutation);
+  });
+
+  test("plans, prices, grants and unrelated behaviour are untouched", () => {
+    expect(pastDueSql).toContain("begin;");
+    expect(pastDueSql).toContain("commit;");
+    expect(pastDueSql).not.toMatch(/alter table/i);
+    expect(pastDueSql).not.toMatch(/drop (policy|constraint|index)/i);
+    expect(pastDueSql).not.toMatch(/(update|insert into|delete from) public\.monetization_plans/i);
+    expect(pastDueSql).toContain("grant execute on function public.has_monetization_entitlement(uuid, text) to authenticated;");
+    expect(pastDueSql).toContain("grant execute on function public.expire_due_creator_subscriptions() to service_role;");
+    expect(pastDueSql).toContain("grant execute on function public.process_paystack_event(text, text, text, text, bigint, text, jsonb, text) to service_role;");
+    expect(pastDueSql).toContain("p_provider_plan_code text default null");
   });
 });

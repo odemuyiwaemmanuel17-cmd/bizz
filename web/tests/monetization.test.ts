@@ -4,7 +4,7 @@ import {
   cancellationSelection,
   eligibleCancellationSubscriptions,
   formatMinorAmount,
-  isActiveSubscription,
+  hasPaidAccess,
   type CreatorSubscription,
 } from "../src/lib/monetization";
 
@@ -29,10 +29,25 @@ function subscriptionRow(overrides: Partial<CreatorSubscription> = {}): CreatorS
 test("billing offers an active subscription and a cancellable past-due one", () => {
   const active = subscriptionRow({ id: "live" });
   const pastDue = subscriptionRow({ id: "due", status: "past_due" });
-  // The server flags both cancellable so the owner can stop future charges...
+  // The server flags both cancellable so the owner can stop future charges,
+  // and a failed renewal keeps the period it has already paid for.
   assert.deepEqual(eligibleCancellationSubscriptions([active, pastDue]), [active, pastDue]);
-  // ...but a past-due row is never the current paid plan.
-  assert.equal(isActiveSubscription(pastDue), false);
+  assert.equal(hasPaidAccess(pastDue), true);
+});
+
+test("a failed renewal grants access only inside the paid-through period", () => {
+  const now = Date.parse("2026-05-01T00:00:00.000Z");
+  const pastDueAccess = (iso: string | null) => hasPaidAccess(subscriptionRow({ status: "past_due", currentPeriodEnd: iso }), now);
+  assert.equal(pastDueAccess("2026-05-02T00:00:00.000Z"), true);
+  // Exactly at the paid-through instant the period is over.
+  assert.equal(pastDueAccess("2026-05-01T00:00:00.000Z"), false);
+  assert.equal(pastDueAccess("2026-04-30T00:00:00.000Z"), false);
+  // An open-ended failed renewal must never grant access indefinitely.
+  assert.equal(pastDueAccess(null), false);
+  // A cancellation scheduled for the period end does not shorten it.
+  assert.equal(hasPaidAccess(subscriptionRow({ status: "past_due", cancelAtPeriodEnd: true, currentPeriodEnd: "2026-05-02T00:00:00.000Z" }), now), true);
+  // Active plans keep the existing open-ended behaviour.
+  assert.equal(hasPaidAccess(subscriptionRow({ status: "active", currentPeriodEnd: null }), now), true);
 });
 
 test("billing never offers a state that is not live or not server-approved", () => {
