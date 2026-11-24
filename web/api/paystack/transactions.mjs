@@ -12,6 +12,15 @@ const SUBSCRIPTION_FIELDS = "id,plan_code,status,provider,provider_subscription_
  */
 const LIVE_SUBSCRIPTION_LIMIT = 100;
 
+/**
+ * Statuses that still represent a subscription Paystack can charge, so the
+ * owner must be able to see and manage it. A superseded subscription
+ * (cancellation_pending) belongs here: it was replaced locally, but nothing has
+ * confirmed that its Paystack subscription is disabled, so it may still charge.
+ * It never becomes the current plan and never grants access.
+ */
+const LIVE_SUBSCRIPTION_STATUSES = Object.freeze(["active", "past_due", "cancellation_pending"]);
+
 function mapSubscription(row) {
   if (!row) return null;
   return {
@@ -43,14 +52,14 @@ export default async function handler(request, response) {
       client.from("creator_subscriptions").select(SUBSCRIPTION_FIELDS).eq("creator_id", user.id).in("status", ["active", "past_due"]).or(`and(status.eq.active,current_period_end.is.null),current_period_end.gt.${nowIso}`).order("status", { ascending: true }).order("created_at", { ascending: false }).limit(1).maybeSingle(),
       client.from("creator_subscriptions").select(SUBSCRIPTION_FIELDS).eq("creator_id", user.id).in("status", ["pending", "incomplete"]).order("created_at", { ascending: false }).limit(1).maybeSingle(),
       client.from("creator_subscriptions").select(SUBSCRIPTION_FIELDS).eq("creator_id", user.id).order("created_at", { ascending: false }).order("id", { ascending: false }).limit(1).maybeSingle(),
-      // Every live (active or past-due) row for this owner, newest first with
+      // Every live row for this owner, newest first with
       // an id tiebreaker. Several live rows are returned so the owner can
       // choose one; the UI never picks the newest on their behalf. The
       // manage-link endpoint re-checks ownership and eligibility by id.
       //
       // One row beyond the cap is fetched: if it exists the response is marked
       // incomplete instead of quietly pretending the list is exhaustive.
-      client.from("creator_subscriptions").select(SUBSCRIPTION_FIELDS).eq("creator_id", user.id).in("status", ["active", "past_due"]).order("created_at", { ascending: false }).order("id", { ascending: false }).limit(LIVE_SUBSCRIPTION_LIMIT + 1),
+      client.from("creator_subscriptions").select(SUBSCRIPTION_FIELDS).eq("creator_id", user.id).in("status", LIVE_SUBSCRIPTION_STATUSES).order("created_at", { ascending: false }).order("id", { ascending: false }).limit(LIVE_SUBSCRIPTION_LIMIT + 1),
     ]);
     for (const result of [transactions, effective, pending, latest, live]) {
       if (result.error) throw new Error(result.error.message);

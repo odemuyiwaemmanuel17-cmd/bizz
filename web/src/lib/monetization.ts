@@ -1,7 +1,7 @@
 import { getSupabase } from "./supabase";
 
 export type MonetizationEnvironment = "disabled" | "test";
-export type TransactionStatus = "pending" | "succeeded" | "failed" | "refunded" | "cancelled";
+export type TransactionStatus = "pending" | "succeeded" | "failed" | "refunded" | "partially_refunded" | "cancelled";
 
 export interface MonetizationConfig {
   readonly environment: MonetizationEnvironment;
@@ -160,6 +160,7 @@ const SUBSCRIPTION_LABELS: Record<string, string> = {
   incomplete: "Checkout not completed",
   past_due: "Past due",
   cancelled: "Cancelled",
+  cancellation_pending: "Cancellation pending at Paystack",
   expired: "Expired",
   needs_reconciliation: "Needs reconciliation",
   free: "Free",
@@ -174,14 +175,17 @@ export function subscriptionStatusLabel(status: string): string {
  * Live subscriptions the billing UI may offer to the owner.
  *
  * A past-due subscription qualifies (stopping future charges is exactly what
- * that owner needs), but pending, incomplete, cancelled, expired and
- * reconciliation rows never do. The server re-validates the chosen row by id,
- * so this only decides what the owner may pick; it grants nothing.
+ * that owner needs), and so does a superseded one: it was replaced locally, but
+ * Paystack has not confirmed it is disabled, so it may still charge. Pending,
+ * incomplete, cancelled, expired and reconciliation rows never qualify. The
+ * server re-validates the chosen row by id, so this only decides what the owner
+ * may pick; it grants nothing.
  */
 export function eligibleCancellationSubscriptions(
   live: readonly CreatorSubscription[],
 ): readonly CreatorSubscription[] {
-  return live.filter((row) => row.cancellable === true && (row.status === "active" || row.status === "past_due"));
+  return live.filter((row) => row.cancellable === true
+    && (row.status === "active" || row.status === "past_due" || row.status === "cancellation_pending"));
 }
 
 export interface CancellationSelection {
@@ -216,10 +220,11 @@ export function cancellationSelection(
 }
 
 /**
- * Mirrors has_monetization_entitlement as of phase 19: the paid-through period
+ * Mirrors has_monetization_entitlement as of phase 20: the paid-through period
  * grants access whether the row is active or its latest renewal failed
  * (past_due), and nothing beyond that date does. An open-ended row counts only
- * while it is active.
+ * while it is active. A superseded row (cancellation_pending) is not entitled:
+ * the owner replaced it with the plan they now pay for.
  */
 export function hasPaidAccess(subscription: CreatorSubscription | null, now = Date.now()): boolean {
   if (subscription === null || (subscription.status !== "active" && subscription.status !== "past_due")) return false;

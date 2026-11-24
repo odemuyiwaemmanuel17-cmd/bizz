@@ -49,13 +49,15 @@ interface CancelDialogProps {
   readonly paidThrough: string | null;
   /** A past-due row has no active benefits, so the copy must not promise any. */
   readonly pastDue: boolean;
+  /** Replaced by a newer plan, but Paystack has not confirmed it is disabled. */
+  readonly superseded?: boolean;
   readonly busy: boolean;
   readonly error: string | null;
   readonly onKeep: () => void;
   readonly onContinue: () => void;
 }
 
-function CancelDialog({ planName, paidThrough, pastDue, busy, error, onKeep, onContinue }: CancelDialogProps): ReactElement {
+function CancelDialog({ planName, paidThrough, pastDue, superseded = false, busy, error, onKeep, onContinue }: CancelDialogProps): ReactElement {
   const keepRef = useRef<HTMLButtonElement>(null);
   // A failed renewal does not cancel the period already paid for, so the copy
   // must promise exactly the access the entitlement rules still grant.
@@ -88,7 +90,13 @@ function CancelDialog({ planName, paidThrough, pastDue, busy, error, onKeep, onC
       <div className="glass w-full max-w-lg rounded-t-3xl p-6 sm:rounded-3xl sm:p-8">
         <h2 id="cancel-subscription-title" className="text-xl font-bold text-white">Cancel your subscription?</h2>
         <div id="cancel-subscription-body" className="mt-3 space-y-3 text-sm leading-6 text-slate-300">
-          {pastDue && paidThroughActive ? (
+          {superseded ? (
+            <p>
+              You will stop further automatic payment attempts for <strong className="text-white">{planName}</strong>.
+              It was replaced by your newer plan, but nothing has confirmed that Paystack disabled it, so it may still
+              charge you. Cancelling does not refund earlier payments, and it does not affect your newer plan.
+            </p>
+          ) : pastDue && paidThroughActive ? (
             <p>
               You will stop further automatic payment attempts for <strong className="text-white">{planName}</strong>.
               Your latest renewal failed, but this period is already paid, so your benefits stay available until
@@ -293,6 +301,10 @@ export default function BillingPage(): ReactElement {
   const cancellationTarget = selection.target;
   const liveListIncomplete = data.liveSubscriptionsComplete === false;
   const pastDueSubscriptions = data.liveSubscriptions.filter((row) => row.status === "past_due");
+  // Replaced by a newer subscription, but Paystack has never confirmed the old
+  // one is disabled. It grants nothing and it may still charge, so it stays
+  // visible with its own cancellation path until the provider confirms it.
+  const supersededSubscriptions = data.liveSubscriptions.filter((row) => row.status === "cancellation_pending");
   const planName = (planCode: string): string => data.plans.find((plan) => plan.code === planCode)?.name ?? planCode;
   const current = paidSubscription ? data.plans.find((plan) => plan.code === paidSubscription.planCode) : data.plans.find((plan) => plan.code === "free");
   const pendingPlan = data.pendingCheckout ? data.plans.find((plan) => plan.code === data.pendingCheckout?.planCode) : null;
@@ -450,6 +462,38 @@ export default function BillingPage(): ReactElement {
         </section>
       ))}
 
+      {supersededSubscriptions.map((superseded) => (
+        <section key={superseded.id} className="mt-5 rounded-2xl border border-amber-300/30 bg-amber-300/5 p-5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-bold uppercase tracking-[0.16em] text-amber-200">Replaced subscription still live</p>
+              <h2 className="mt-2 text-lg font-bold text-white">{planName(superseded.planCode)}</h2>
+              <p className="mt-2 max-w-2xl text-sm leading-6 text-amber-100/80">
+                You replaced this plan with{current === undefined || paidSubscription === null ? " a newer plan" : ` ${current.name}`},
+                but Paystack has not confirmed that this subscription is disabled. It gives you no plan benefits,
+                and it may still charge you, so cancel it here to stop further payment attempts.
+              </p>
+            </div>
+            <div className="flex w-full flex-col items-start gap-2 sm:w-auto sm:items-end">
+              {eligibleSubscriptions.some((row) => row.id === superseded.id) ? (
+                <>
+                  <button type="button" onClick={() => openCancelDialog(superseded.id)} className="btn-glass border-amber-200/30 text-amber-100">
+                    {superseded.cancelAtPeriodEnd ? "Manage subscription" : "Cancel old subscription"}
+                  </button>
+                  <p className="max-w-none text-xs leading-5 text-amber-100/60 sm:max-w-xs">
+                    Cancellation is completed on Paystack. Nothing changes until their webhook confirms it.
+                  </p>
+                </>
+              ) : (
+                <p className="max-w-none text-xs leading-5 text-amber-100/60 sm:max-w-xs">
+                  This subscription cannot be changed from HustleHub. Contact support so it can be stopped at Paystack.
+                </p>
+              )}
+            </div>
+          </div>
+        </section>
+      ))}
+
       {liveListIncomplete && (
         <section className="mt-5 rounded-2xl border border-amber-300/30 bg-amber-300/5 p-5">
           <p className="text-xs font-bold uppercase tracking-[0.16em] text-amber-200">List limited</p>
@@ -520,6 +564,15 @@ export default function BillingPage(): ReactElement {
                 {plan.priceCents === null ? "Configured by admin" : formatMinorAmount(plan.priceCents, plan.currency ?? "NGN")}
                 <span className="text-xs text-slate-500"> / {plan.billingInterval}</span>
               </p>
+              {plan.code !== paidSubscription?.planCode && eligibleSubscriptions.length > 0 && (
+                // Upgrading opens a SECOND Paystack subscription. HustleHub cannot
+                // disable the old one for the owner (Paystack requires the
+                // customer's email token), so the warning has to be explicit here.
+                <p className="mt-3 rounded-xl border border-amber-300/20 bg-amber-300/5 px-3 py-2 text-xs leading-5 text-amber-100/80">
+                  This starts a new Paystack subscription. Your existing {planName(eligibleSubscriptions[0].planCode)} subscription
+                  is not cancelled automatically, so cancel it from this page afterwards to avoid a second charge.
+                </p>
+              )}
               {plan.code === paidSubscription?.planCode ? (
                 <p className={paidSubscription.status === "past_due" ? "mt-5 text-sm font-semibold text-rose-200" : "mt-5 text-sm font-semibold text-emerald-200"}>
                   {paidSubscription.status === "past_due" ? "Current plan — payment failed, access until the paid-through date" : "Current plan — active until it expires"}
@@ -548,6 +601,9 @@ export default function BillingPage(): ReactElement {
                   {transaction.status === "needs_reconciliation" && (
                     <p className="mt-1 text-xs text-amber-200">Paystack payment needs manual reconciliation. No plan has been granted.</p>
                   )}
+                  {transaction.status === "partially_refunded" && (
+                    <p className="mt-1 text-xs text-amber-200">Partially refunded. Only part of this charge was returned, so the plan it paid for is unaffected.</p>
+                  )}
                 </div>
                 <span className="rounded-full bg-white/10 px-2.5 py-1 text-xs text-slate-300">{label(transaction.status)}</span>
               </li>
@@ -561,6 +617,7 @@ export default function BillingPage(): ReactElement {
           planName={planName(cancellationTarget.planCode)}
           paidThrough={cancellationTarget.currentPeriodEnd}
           pastDue={cancellationTarget.status === "past_due"}
+          superseded={cancellationTarget.status === "cancellation_pending"}
           busy={cancelling}
           error={cancelError}
           onKeep={closeCancelDialog}

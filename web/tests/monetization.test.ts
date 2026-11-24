@@ -50,6 +50,18 @@ test("a failed renewal grants access only inside the paid-through period", () =>
   assert.equal(hasPaidAccess(subscriptionRow({ status: "active", currentPeriodEnd: null }), now), true);
 });
 
+test("a superseded subscription is offered so its charges can still be stopped", () => {
+  const superseded = subscriptionRow({ id: "old", status: "cancellation_pending" });
+  // Regression guard: an upgrade marked the old row 'cancelled', which removed
+  // the only route to stop a Paystack subscription that was still charging.
+  assert.deepEqual(eligibleCancellationSubscriptions([superseded]), [superseded]);
+  // It still grants nothing: the owner already pays for the plan that replaced it.
+  assert.equal(hasPaidAccess(superseded), false);
+  assert.equal(hasPaidAccess(subscriptionRow({ status: "cancellation_pending", currentPeriodEnd: "2099-01-01T00:00:00.000Z" })), false);
+  // A row the server could not flag stays unofferable.
+  assert.deepEqual(eligibleCancellationSubscriptions([{ ...superseded, cancellable: false }]), []);
+});
+
 test("billing never offers a state that is not live or not server-approved", () => {
   for (const status of ["pending", "incomplete", "needs_reconciliation", "cancelled", "expired"]) {
     // Even a row wrongly flagged cancellable cannot enable the control.

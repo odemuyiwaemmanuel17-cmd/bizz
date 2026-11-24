@@ -153,7 +153,9 @@ describe("GET /api/paystack/transactions liveSubscriptions", () => {
       && Array.isArray(query.filters.status)
       && query.filters.status.includes("active")
       && query.filters.status.includes("past_due"));
-    expect(liveQuery?.filters).toMatchObject({ creator_id: "user-a", status: ["active", "past_due"] });
+    // A superseded row is included too: it was replaced locally, but Paystack
+    // has not confirmed it is disabled, so it may still charge.
+    expect(liveQuery?.filters).toMatchObject({ creator_id: "user-a", status: ["active", "past_due", "cancellation_pending"] });
     expect(liveQuery?.orders).toEqual([
       { column: "created_at", ascending: false },
       { column: "id", ascending: false },
@@ -223,6 +225,27 @@ describe("GET /api/paystack/transactions liveSubscriptions", () => {
     const rows = liveList(res.body);
     expect(rows).toHaveLength(1);
     expect(rows[0]?.cancellable).toBe(false);
+  });
+
+  test("a superseded subscription stays listed and manageable but never current", async () => {
+    db.subscriptions = [
+      subscription({ id: "new", created_at: "2026-03-01T00:00:00.000Z", provider_subscription_id: "SUB_new" }),
+      subscription({ id: "old", status: "cancellation_pending", created_at: "2026-01-01T00:00:00.000Z" }),
+    ];
+    const res = await callTransactions();
+    const rows = liveList(res.body);
+    // An upgrade must not hide the subscription it replaced.
+    expect(rows.map((row) => row.id)).toEqual(["new", "old"]);
+    const old = rows.find((row) => row.id === "old");
+    expect(old?.status).toBe("cancellation_pending");
+    expect(old?.cancellable).toBe(true);
+    // It grants nothing, so it is never the current plan.
+    expect((res.body?.subscription as Record<string, unknown> | undefined)?.id).toBe("new");
+    // The current-plan query does not consider it at all.
+    const effective = db.queries.find((query) => query.table === "creator_subscriptions"
+      && query.limit === 1
+      && Array.isArray(query.filters.status));
+    expect(effective?.filters.status).toEqual(["active", "past_due"]);
   });
 
   test("never exposes provider subscription codes or owner identifiers", async () => {

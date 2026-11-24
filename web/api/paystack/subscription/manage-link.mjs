@@ -46,12 +46,17 @@ function explain(row) {
   // A lapsed paid period is not a reason to refuse: after a failed renewal the
   // provider may still retry the charge, so the owner must still reach it. Only
   // a terminal row (cancelled/expired) or an unlinked row stops us, and those
-  // are explained above.
+  // are explained above. A superseded row (cancellation_pending) is live at the
+  // provider and therefore reachable, which is the whole point of that state.
   return "This subscription cannot be cancelled from HustleHub.";
 }
 
-/** Statuses that can still represent a live provider subscription. */
-const LIVE_SUBSCRIPTION_STATUSES = Object.freeze(["active", "past_due"]);
+/**
+ * Statuses that can still represent a live provider subscription. A superseded
+ * subscription is included: it was replaced locally, but until Paystack sends
+ * subscription.disable it can still charge, so its owner must still reach it.
+ */
+const LIVE_SUBSCRIPTION_STATUSES = Object.freeze(["active", "past_due", "cancellation_pending"]);
 
 /**
  * Loads one subscription strictly by the authenticated user's id. A code, an

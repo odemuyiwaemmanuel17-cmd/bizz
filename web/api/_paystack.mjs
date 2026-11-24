@@ -297,10 +297,13 @@ export function isEntitled(subscription, now = Date.now()) {
 /**
  * Statuses whose owner may still be sent to Paystack's management page. A
  * failing renewal (past_due) is included: stopping future charges is exactly
- * what that user needs. Pending/incomplete checkouts and reconciliation rows
- * are excluded because they are not real, verified provider subscriptions.
+ * what that user needs. A superseded subscription (cancellation_pending) is
+ * included too: it was replaced locally, but Paystack was never asked to
+ * disable it, so it may still charge. Pending/incomplete checkouts and
+ * reconciliation rows are excluded because they are not real, verified
+ * provider subscriptions.
  */
-const MANAGEABLE_SUBSCRIPTION_STATUSES = new Set(["active", "past_due"]);
+const MANAGEABLE_SUBSCRIPTION_STATUSES = new Set(["active", "past_due", "cancellation_pending"]);
 
 /**
  * Single source of truth for "can this subscription be handed to Paystack?"
@@ -312,6 +315,11 @@ const MANAGEABLE_SUBSCRIPTION_STATUSES = new Set(["active", "past_due"]);
  * Expired and cancelled rows are excluded because the provider subscription is
  * already gone; pending, incomplete and reconciliation rows because they are
  * not a verified provider subscription.
+ *
+ * `cancelled` stays excluded even though a phase 18/19 upgrade could write it
+ * without provider confirmation: nothing distinguishes such a legacy row from
+ * one Paystack really did disable, so it is not guessed at here. Phase 20 stops
+ * creating that state (superseded live rows become `cancellation_pending`).
  */
 export function isCancellableSubscription(subscription) {
   if (!subscription || typeof subscription !== "object") return false;
