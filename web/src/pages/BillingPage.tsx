@@ -426,7 +426,9 @@ export default function BillingPage(): ReactElement {
                   : " Cancelling stops further payment attempts. It does not refund earlier payments and does not restore benefits."}
               </p>
             </div>
-            <div className="flex flex-col items-start gap-2 sm:items-end">
+            {/* Full width on phones so the note wraps below the copy instead of
+                squeezing the explanation into a one-word column. */}
+            <div className="flex w-full flex-col items-start gap-2 sm:w-auto sm:items-end">
               {singleTarget?.id === pastDue.id ? (
                 <>
                   <button type="button" onClick={() => openCancelDialog(pastDue.id)} className="btn-glass border-rose-200/30 text-rose-100">
@@ -437,7 +439,7 @@ export default function BillingPage(): ReactElement {
                   </p>
                 </>
               ) : (
-                <p className="max-w-xs text-xs leading-5 text-rose-100/60">
+                <p className="max-w-none text-xs leading-5 text-rose-100/60 sm:max-w-xs">
                   {eligibleSubscriptions.some((row) => row.id === pastDue.id)
                     ? "Choose this subscription below to manage it."
                     : "This subscription cannot be changed from HustleHub. Contact support if you need help."}

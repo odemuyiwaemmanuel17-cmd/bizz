@@ -610,19 +610,47 @@ describe("phase19 past-due migration", () => {
     expect(entitlement).not.toContain("needs_reconciliation");
   });
 
-  test("a stale failed-charge event cannot demote a paid subscription", () => {
-    const failure = pastDueSection(
+  function failureSection(): string {
+    return pastDueSection(
       "if p_event_type in ('invoice.payment_failed', 'charge.failed') then",
       "Subscription lifecycle: exact subscription code only",
     );
-    // The provider timestamp is compared with the last verified payment...
+  }
+
+  test("a delayed failure cannot demote a subscription that already renewed", () => {
+    const failure = failureSection();
+    // A dated failure is ordered against the last verified payment, so a slow,
+    // retried or replayed delivery after charge.success changes nothing.
     expect(failure).toContain("nullif(p_payload #>> '{data,created_at}', '')::timestamptz");
-    expect(failure).toContain("and (failure_at is null or last_payment_at is null or last_payment_at <= failure_at)");
-    // ...and the transition is still guarded by the state it expects, so a
-    // duplicate failure changes nothing.
-    expect(failure).toContain("and status = 'active'");
-    // A failed charge never extends, shortens or rewrites the paid period.
+    expect(failure).toContain("(failure_at is not null and (last_payment_at is null or last_payment_at <= failure_at))");
+    // Every demotion still requires the exact provider code in an active state,
+    // so a duplicate failure for an already past-due row is a no-op.
+    expect(failure).toMatch(/and provider_subscription_id = subscription_code\s+and status = 'active'/);
+    // The demotion never moves the paid period: a late failure cannot shorten,
+    // extend or rewrite what the owner already paid for.
     expect(failure).not.toContain("current_period_end =");
+  });
+
+  test("a failure without a usable timestamp cannot revoke a running paid period", () => {
+    const failure = failureSection();
+    // Regression guard: an undated event used to demote unconditionally, so a
+    // delayed failure with no data.created_at revoked paid access.
+    expect(failure).toContain("failure_at is null");
+    expect(failure).toContain("current_period_end is null or current_period_end <= now()");
+    // The ambiguity is surfaced on the event for review instead of being silent.
+    expect(failure).toContain("failure_timestamp_missing");
+    expect(failure).toContain("get diagnostics affected = row_count;");
+  });
+
+  test("a missing, invalid or second-precision timestamp fails safe", () => {
+    const failure = failureSection();
+    // An invalid value raises inside the block and is treated as missing.
+    expect(failure).toContain("begin");
+    expect(failure).toContain("exception when others then");
+    expect(failure).toContain("failure_at := null;");
+    // A truncated provider timestamp compares as "not newer", which can only
+    // keep an already-paid period, never revoke it.
+    expect(failure).toContain("last_payment_at <= failure_at");
   });
 
   test("provider confirmation still ends the subscription and its management", () => {
@@ -657,5 +685,98 @@ describe("phase19 past-due migration", () => {
     expect(pastDueSql).toContain("grant execute on function public.expire_due_creator_subscriptions() to service_role;");
     expect(pastDueSql).toContain("grant execute on function public.process_paystack_event(text, text, text, text, bigint, text, jsonb, text) to service_role;");
     expect(pastDueSql).toContain("p_provider_plan_code text default null");
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Phase 19 refund scoping (static, no SQL is executed)                */
+/* ------------------------------------------------------------------ */
+
+function refundSection(): string {
+  return pastDueSection(
+    "if p_event_type like 'refund.%' then",
+    "\n  update public.payment_webhook_events set status = 'ignored', processed_at = now() where id = event_row.id;\n  return jsonb_build_object('ignored', true);",
+  );
+}
+
+describe("phase19 refund scoping", () => {
+  test("a refund can only reach the subscription its own payment funded", () => {
+    const refund = refundSection();
+    // The refunded payment is resolved by provider reference and locked, so it
+    // is always one specific local transaction.
+    expect(refund).toContain("from public.payment_transactions");
+    expect(refund).toContain("provider_reference = coalesce(p_reference, p_payload #>> '{data,transaction_reference}')");
+    expect(refund).toContain("for update;");
+    // The subscription is taken from that payment's server-written metadata...
+    expect(refund).toContain("subscription_id := nullif(transaction_row.metadata ->> 'subscription_id', '')::uuid");
+    // ...and the transition is by that exact id, never by owner, customer or code.
+    expect(refund).toContain("where s.id = subscription_id");
+    expect(refund).not.toContain("creator_id =");
+    expect(refund).not.toContain("provider_customer_code");
+  });
+
+  test("a partial refund never terminates a subscription", () => {
+    const refund = refundSection();
+    expect(refund).toContain("refund_amount >= transaction_row.amount_cents");
+    expect(refund).toContain("transaction_row.transaction_kind = 'subscription'");
+    // The recorded-but-not-terminal outcome is written to the event.
+    expect(refund).toContain("refund_recorded_only");
+  });
+
+  test("a refund of a superseded period cannot end a newer subscription", () => {
+    const refund = refundSection();
+    expect(refund).toContain("not exists (");
+    expect(refund).toContain("later.metadata ->> 'subscription_id' = subscription_id::text");
+    expect(refund).toContain("later.status in ('succeeded', 'refunded')");
+    expect(refund).toContain("later.created_at > transaction_row.created_at");
+  });
+
+  test("a refund never grants access and never overwrites a reviewable state", () => {
+    const refund = refundSection();
+    expect(refund).not.toMatch(/set status = 'active'/);
+    expect(refund).not.toMatch(/set status = 'past_due'/);
+    expect(refund).toContain("and s.status in ('active', 'past_due')");
+  });
+
+  test("a refund without a refund identifier is parked for reconciliation", () => {
+    const refund = refundSection();
+    expect(refund).toContain("refund_id_missing");
+    expect(refund).toContain("set status = 'needs_reconciliation'");
+    // The guard must precede the write that would otherwise repeat per delivery.
+    const guard = refund.indexOf("refund_id_missing");
+    const insert = refund.indexOf("insert into public.payment_refunds");
+    expect(insert).toBeGreaterThan(guard);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Phase 19 migration compatibility (static, no SQL is executed)       */
+/* ------------------------------------------------------------------ */
+
+describe("phase19 migration compatibility", () => {
+  test("exactly the three expected functions are replaced", () => {
+    const replaced = [...pastDueSql.matchAll(/create or replace function public\.(\w+)/g)].map((match) => match[1]).sort();
+    expect(replaced).toEqual(["expire_due_creator_subscriptions", "has_monetization_entitlement", "process_paystack_event"]);
+  });
+
+  test("signatures, security settings and grants match phase 17 and 18", () => {
+    // Phase 17 introduced (and phase 18 preserved) the 8-argument contract, so
+    // the webhook, verify endpoint and PostgREST resolver are unaffected.
+    expect(pastDueSql).toContain("p_provider_plan_code text default null");
+    expect(pastDueSql).toContain("grant execute on function public.process_paystack_event(text, text, text, text, bigint, text, jsonb, text) to service_role;");
+    expect(pastDueSql).toContain("revoke all on function public.process_paystack_event(text, text, text, text, bigint, text, jsonb, text) from public, anon, authenticated;");
+    expect(pastDueSql).toContain("revoke all on function public.expire_due_creator_subscriptions() from public, anon, authenticated;");
+    expect(pastDueSql).toContain("language plpgsql");
+    expect(pastDueSql).toContain("security definer");
+    expect(pastDueSql).toContain("set search_path = public");
+  });
+
+  test("the migration is transactional and safe to re-run", () => {
+    expect(pastDueSql).toContain("begin;");
+    expect(pastDueSql).toContain("commit;");
+    expect(pastDueSql).toContain("notify pgrst, 'reload schema';");
+    // Only create-or-replace bodies plus their grants, so a second run is a no-op.
+    expect(pastDueSql).not.toMatch(/create table|alter table|create index|create policy|create trigger|drop function|drop table/i);
+    expect(pastDueSql).not.toMatch(/(update|insert into|delete from) public\.(monetization_plans|monetization_config)/i);
   });
 });

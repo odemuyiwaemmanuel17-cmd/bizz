@@ -28,7 +28,15 @@
 --   3. process_paystack_event() ignores a failed-charge event whose own
 --      provider timestamp predates the last verified payment, so a late,
 --      retried or replayed failure cannot demote a subscription that has since
---      renewed successfully.
+--      renewed successfully. When the event carries no parseable timestamp it
+--      may only demote a row whose paid period is not still running, and the
+--      ambiguity is recorded on the webhook event for review.
+--   4. The refund branch of process_paystack_event() terminates a subscription
+--      only when the refund fully reverses the charge that funded that same
+--      subscription's CURRENT period. A partial refund, or a refund of a
+--      superseded period, is recorded but ends nothing; a refund event that
+--      carries no refund identifier is parked for reconciliation instead of
+--      being written once per delivery.
 --
 -- WHAT DOES NOT CHANGE
 --   * No table, column, index, constraint, policy, price, plan code, plan
@@ -522,12 +530,34 @@ begin
 
     -- Idempotent by state: a duplicate failure for an already past-due row
     -- changes nothing, and an expired or cancelled row is never resurrected.
+    --
+    -- A dated failure is authoritative: it demotes unless a verified payment
+    -- landed after it. An undated failure cannot be ordered against
+    -- last_payment_at at all, so it may only demote a row whose paid period is
+    -- not still running. Revoking a period that was already paid for is never
+    -- the safe reading of an ambiguous event.
     update public.creator_subscriptions
     set status = 'past_due', updated_at = now()
     where provider = 'paystack'
       and provider_subscription_id = subscription_code
       and status = 'active'
-      and (failure_at is null or last_payment_at is null or last_payment_at <= failure_at);
+      and (
+        (failure_at is not null and (last_payment_at is null or last_payment_at <= failure_at))
+        or (
+          failure_at is null
+          and (last_payment_at is null or current_period_end is null or current_period_end <= now())
+        )
+      );
+    get diagnostics affected = row_count;
+
+    -- Ambiguity is recorded on the event rather than turned into a
+    -- reconciliation state: no money is unaccounted for, and access is still
+    -- bounded by the subscription's own paid-through date.
+    if failure_at is null then
+      update public.payment_webhook_events
+      set error_message = 'failure_timestamp_missing: data.created_at was missing or unparseable, so only subscriptions outside a running paid period were marked past due (' || affected || ' row(s)).'
+      where id = event_row.id;
+    end if;
 
     update public.payment_webhook_events set status = 'processed', processed_at = now() where id = event_row.id;
     return jsonb_build_object('processed', true);
@@ -688,6 +718,18 @@ begin
       return jsonb_build_object('ignored', true, 'reason', 'refund_transaction_not_found');
     end if;
     refund_id := coalesce(p_payload #>> '{data,id}', p_payload #>> '{data,refund_id}');
+
+    -- A refund without its own provider identity cannot be deduplicated:
+    -- every delivery would insert another refund row and re-apply its effect.
+    -- Park it for review instead of guessing which refund it is.
+    if nullif(trim(coalesce(refund_id, '')), '') is null then
+      update public.payment_webhook_events
+      set status = 'needs_reconciliation', processed_at = now(),
+          error_message = 'refund_id_missing: Paystack refund event carries no refund identifier.'
+      where id = event_row.id;
+      return jsonb_build_object('reconciliation_required', true, 'reason', 'refund_id_missing');
+    end if;
+
     refund_amount := coalesce(nullif(p_payload #>> '{data,amount}', '')::bigint, transaction_row.amount_cents);
     refund_currency := upper(coalesce(nullif(p_payload #>> '{data,currency}', ''), transaction_row.currency));
     refund_status := case
@@ -702,9 +744,36 @@ begin
       set status = excluded.status, reason = excluded.reason, updated_at = now();
     if p_event_type = 'refund.processed' then
       update public.payment_transactions set status = 'refunded', refunded_at = now(), updated_at = now() where id = transaction_row.id;
+
+      -- A refund may only end the subscription its own refunded payment funded,
+      -- and only when it fully reverses the charge for that subscription's
+      -- CURRENT period. A partial refund leaves the plan alone, and a refund of
+      -- an older period must not terminate a subscription whose newer payment
+      -- is still what funds it. Rows awaiting review are never overwritten.
       subscription_id := nullif(transaction_row.metadata ->> 'subscription_id', '')::uuid;
-      if subscription_id is not null then
-        update public.creator_subscriptions set status = 'expired', cancel_at_period_end = true, updated_at = now() where id = subscription_id;
+      if subscription_id is not null
+        and transaction_row.transaction_kind = 'subscription'
+        and refund_amount >= transaction_row.amount_cents then
+        update public.creator_subscriptions s
+        set status = 'expired', cancel_at_period_end = true, updated_at = now()
+        where s.id = subscription_id
+          and s.status in ('active', 'past_due')
+          and not exists (
+            select 1
+            from public.payment_transactions later
+            where later.transaction_kind = 'subscription'
+              and later.status in ('succeeded', 'refunded')
+              and later.id <> transaction_row.id
+              and later.metadata ->> 'subscription_id' = subscription_id::text
+              and later.created_at > transaction_row.created_at
+          );
+        get diagnostics affected = row_count;
+
+        if affected = 0 then
+          update public.payment_webhook_events
+          set error_message = 'refund_recorded_only: the refunded charge is not the payment funding a live subscription period, so no subscription was terminated.'
+          where id = event_row.id;
+        end if;
       end if;
     end if;
     update public.payment_webhook_events set status = 'processed', processed_at = now() where id = event_row.id;
