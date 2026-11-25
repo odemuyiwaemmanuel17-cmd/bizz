@@ -45,7 +45,10 @@
 --    Paystack documents no "renewal resumed" webhook (its event list is
 --    subscription.create / subscription.disable / subscription.not_renew /
 --    subscription.expiring_cards / invoice.* / charge.* / refund.*), so nothing
---    else is treated as proof of resumption.
+--    else is treated as proof of resumption. A payment whose own `paid_at` is
+--    missing or unparseable cannot be ordered against the boundary at all, so
+--    it preserves the flag too (annotated `payment_timestamp_unverified`)
+--    rather than clearing it on a guess.
 --
 -- 3. A refund of part of a charge used to mark the whole transaction
 --    'refunded'. The transaction now becomes 'partially_refunded' unless every
@@ -54,6 +57,12 @@
 --    that carries no refund identifier is still parked on the webhook event as
 --    'needs_reconciliation' (refund_id_missing): it cannot be applied, so there
 --    is no amount to report against the transaction.
+--
+-- 4. `admin_platform_overview().confirmedPayments` counted only
+--    status = 'succeeded', so a charge that was partly refunded vanished from
+--    the "confirmed payments" figure even though most of the money arrived. It
+--    now counts 'partially_refunded' too, matching the revenue figures in
+--    admin_monetization_summary. A fully 'refunded' charge still does not count.
 --
 -- WHAT DOES NOT CHANGE
 --   * No price, plan record, Paystack plan code, secret or environment value.
@@ -70,6 +79,20 @@
 --         and superseded_at is not null
 --         and nullif(trim(provider_subscription_id), '') is not null;
 --     and must be resolved at Paystack by the operator or the owner.
+--   * Legacy refunds are NOT rewritten. Before this phase any processed refund
+--     set the whole transaction 'refunded', so a charge that was only partly
+--     returned is already labelled 'refunded' with no recorded amount. Those
+--     rows keep that label, and admin_monetization_summary keeps counting them
+--     as fully refunded (refundedCents = amount_cents) while the partial sums
+--     stay visible in payment_refunds. A charge refunded from this phase on can
+--     never reach that state. Legacy rows are found with:
+--       select t.id, t.provider_reference, t.amount_cents,
+--              coalesce(sum(r.amount_cents) filter (where r.status = 'processed'), 0) as recorded_refunds
+--       from public.payment_transactions t
+--       left join public.payment_refunds r on r.transaction_id = t.id
+--       where t.status = 'refunded'
+--       group by t.id
+--       having coalesce(sum(r.amount_cents) filter (where r.status = 'processed'), 0) < t.amount_cents;
 --   * Webhook idempotency, ownership checks, plan/amount/currency verification
 --     and refund scoping are preserved verbatim from phase 19.
 --
@@ -77,9 +100,12 @@
 --   * Phase 14/17/18/19: process_paystack_event keeps its 8-argument
 --     signature, security definer, search_path and service_role grant.
 --     admin_monetization_summary keeps its (timestamptz, timestamptz)
---     signature and authenticated grant. The two CHECK constraints are
---     re-created only to admit the two new values, and the column added is
---     nullable-free with a default so existing rows stay valid.
+--     signature and authenticated grant. admin_platform_overview keeps its
+--     no-argument signature, security definer, search_path and authenticated
+--     grant, and every figure in it except confirmedPayments is copied from
+--     phase 11 verbatim. The two CHECK constraints are re-created only to admit
+--     the two new values, and the column added is nullable-free with a default
+--     so existing rows stay valid.
 --   * Application mirrors that must stay in agreement with this file:
 --     web/api/_paystack.mjs (isCancellableSubscription),
 --     web/api/paystack/transactions.mjs (live list),
@@ -366,6 +392,15 @@ begin
           -- refund decision instead of reactivating the replaced plan next to
           -- the plan they upgraded to.
           reason := 'subscription_superseded';
+        elsif subscription_row.subscription_status in ('cancelled', 'expired') then
+          -- subscription.disable (or a full refund, or a legacy supersession)
+          -- already ended this subscription. A charge delivered afterwards is a
+          -- late, retried or replayed payment whose provider event is older than
+          -- the state we hold, and Paystack documents no event that proves the
+          -- customer re-enabled it. The recorded state must not be overwritten
+          -- by a stale delivery, so the money is parked for a refund decision
+          -- instead of silently granting a plan the provider has stopped.
+          reason := 'subscription_ended';
         elsif customer_code is not null and exists (
           select 1 from public.creator_subscriptions other
           where other.provider = 'paystack'
@@ -431,6 +466,17 @@ begin
       return jsonb_build_object('reconciliation_required', true, 'reason', reason);
     end if;
 
+    -- A malformed provider timestamp must not abort a verified charge: the
+    -- money is real and every other check already passed. It is parsed once
+    -- here, safely. A value that cannot be read leaves payment_at null, which
+    -- the renewal comparison below treats as unproven rather than as "now".
+    payment_at := null;
+    begin
+      payment_at := nullif(p_payload #>> '{data,paid_at}', '')::timestamptz;
+    exception when others then
+      payment_at := null;
+    end;
+
     update public.payment_transactions
     set status = 'succeeded',
         verification_status = 'verified',
@@ -439,7 +485,7 @@ begin
         verified_amount_cents = p_amount_cents,
         verified_currency = upper(coalesce(p_currency, '')),
         verified_at = now(),
-        paid_at = coalesce(nullif(p_payload #>> '{data,paid_at}', '')::timestamptz, now()),
+        paid_at = coalesce(payment_at, now()),
         payment_channel = p_payload #>> '{data,channel}',
         provider_customer_code = coalesce(customer_code, provider_customer_code),
         provider_subscription_code = coalesce(subscription_code, provider_subscription_code),
@@ -458,16 +504,12 @@ begin
       -- the period that was ending (the renewal already in flight when
       -- cancellation was requested), so it must leave the flag alone.
       --
-      -- An unparseable paid_at is treated as "now", which can only be more
-      -- conservative than guessing: it still has to beat the boundary.
-      payment_at := null;
-      begin
-        payment_at := nullif(p_payload #>> '{data,paid_at}', '')::timestamptz;
-      exception when others then
-        payment_at := null;
-      end;
-      payment_at := coalesce(payment_at, now());
-      renewed := subscription_row.cancel_at_period_end = true
+      -- Only the provider's own timestamp can prove the payment is later than
+      -- the boundary. Without a parseable one there is nothing to compare, so
+      -- the flag is preserved: an unreadable timestamp is never evidence that
+      -- renewal resumed. payment_at was parsed safely above.
+      renewed := payment_at is not null
+        and subscription_row.cancel_at_period_end = true
         and subscription_row.current_period_end is not null
         and payment_at > subscription_row.current_period_end;
 
@@ -536,6 +578,10 @@ begin
       if renewed then
         update public.payment_webhook_events
         set error_message = 'renewal_resumed: a verified payment dated after the cancelled paid-through date was applied, so cancel_at_period_end was cleared.'
+        where id = event_row.id;
+      elsif subscription_row.cancel_at_period_end and payment_at is null then
+        update public.payment_webhook_events
+        set error_message = 'payment_timestamp_unverified: data.paid_at was missing or unparseable, so this payment could not be proven to follow the cancelled paid-through date; cancel_at_period_end is preserved.'
         where id = event_row.id;
       elsif subscription_row.cancel_at_period_end then
         update public.payment_webhook_events
@@ -924,6 +970,62 @@ end;
 $$;
 revoke all on function public.admin_monetization_summary(timestamptz, timestamptz) from public;
 grant execute on function public.admin_monetization_summary(timestamptz, timestamptz) to authenticated;
+
+-- Copied verbatim from phase 11 except 'confirmedPayments', which now counts a
+-- partially refunded charge as a confirmed payment instead of dropping it.
+create or replace function public.admin_platform_overview()
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare result jsonb;
+begin
+  perform public.require_verification_admin();
+  select jsonb_build_object(
+    'totalUsers', (select count(*) from public.profiles),
+    'newUsers', (select count(*) from public.profiles where created_at >= now() - interval '30 days'),
+    'totalCreators', (select count(*) from public.profiles),
+    'verifiedCreators', (select count(*) from public.profiles where is_verified = true),
+    'publishedVideos', (select count(*) from public.creator_videos where status = 'published'),
+    'totalListings', (select count(*) from public.listings),
+    'activeListings', (select count(*) from public.listings where status = 'active'),
+    'totalIdeas', (select count(*) from public.ideas),
+    'validationVotes', (select count(*) from public.idea_votes),
+    'likes', (select count(*) from public.video_likes),
+    'saves', (select count(*) from public.saved_videos),
+    'comments', (select count(*) from public.video_comments),
+    'follows', (select count(*) from public.creator_follows),
+    'pendingVerification', (select count(*) from public.creator_verification_requests where status = 'pending'),
+    'promotionRequests', (select count(*) from public.promotion_requests where status = 'pending'),
+    'activePromotions', (select count(*) from public.promotion_orders where status = 'active' and ends_at > now()),
+    'paymentRecords', (select count(*) from public.payment_transactions),
+    'confirmedPayments', (select count(*) from public.payment_transactions where status in ('succeeded', 'partially_refunded')),
+    'paymentEnvironment', (select environment from public.monetization_config where id = 1),
+    'recentActivity', coalesce((
+      select jsonb_agg(recent.payload order by recent.created_at desc)
+      from (
+        select * from (
+          select p.created_at, jsonb_build_object('kind', 'user', 'label', 'New user profile', 'entityId', p.id, 'createdAt', p.created_at) as payload from public.profiles p
+          union all
+          select v.created_at, jsonb_build_object('kind', 'video', 'label', 'Creator video', 'entityId', v.id, 'createdAt', v.created_at) from public.creator_videos v
+          union all
+          select l.created_at, jsonb_build_object('kind', 'listing', 'label', 'Bizz listing', 'entityId', l.id, 'createdAt', l.created_at) from public.listings l
+          union all
+          select i.created_at, jsonb_build_object('kind', 'idea', 'label', 'Validation idea', 'entityId', i.id, 'createdAt', i.created_at) from public.ideas i
+          union all
+          select r.created_at, jsonb_build_object('kind', 'verification', 'label', 'Verification application', 'entityId', r.id, 'createdAt', r.created_at) from public.creator_verification_requests r
+        ) all_activity
+        order by created_at desc
+        limit 12
+      ) recent
+    ), '[]'::jsonb)
+  ) into result;
+  return result;
+end;
+$$;
+revoke all on function public.admin_platform_overview() from public;
+grant execute on function public.admin_platform_overview() to authenticated;
 
 notify pgrst, 'reload schema';
 

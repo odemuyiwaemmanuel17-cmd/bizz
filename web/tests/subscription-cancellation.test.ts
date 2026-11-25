@@ -898,6 +898,23 @@ describe("phase20 upgrade supersedes without claiming a provider cancellation", 
     expect(handler).toContain("elsif subscription_row.subscription_status = 'cancellation_pending' then");
   });
 
+  test("a charge delivered after the subscription was ended does not restart it", () => {
+    const handler = phase20Section(
+      "create or replace function public.process_paystack_event(",
+      "notify pgrst, 'reload schema';",
+    );
+    // Regression guard: activation ran for every verified charge, so a late or
+    // replayed charge.success could turn a row ended by subscription.disable (or
+    // by a full refund) back into 'active' and grant a plan the provider stopped.
+    const ended = handler.indexOf("reason := 'subscription_ended';");
+    const reconcile = handler.indexOf("jsonb_build_object('reconciliation_required', true, 'reason', reason)", ended);
+    const activation = handler.indexOf("      update public.creator_subscriptions\n      set status = 'active',");
+    expect(ended).toBeGreaterThan(-1);
+    expect(reconcile).toBeGreaterThan(ended);
+    expect(activation).toBeGreaterThan(reconcile);
+    expect(handler).toContain("elsif subscription_row.subscription_status in ('cancelled', 'expired') then");
+  });
+
   test("the new state is added to the existing constraints without redesigning them", () => {
     expect(supersededSql).toContain("drop constraint if exists creator_subscriptions_status_check");
     expect(supersededSql).toContain("drop constraint if exists payment_transactions_status_check");
@@ -914,9 +931,10 @@ describe("phase20 successful payment after non-renewal", () => {
     const activation = phase20ActivationSection();
     // A charge dated at or before the paid-through date funded the period that
     // was already paid for, so renewal has not resumed.
-    expect(activation).toContain("renewed := subscription_row.cancel_at_period_end = true");
-    expect(activation).toContain("subscription_row.current_period_end is not null");
-    expect(activation).toContain("payment_at > subscription_row.current_period_end");
+    expect(activation).toContain("renewed := payment_at is not null");
+    expect(activation).toContain("and subscription_row.cancel_at_period_end = true");
+    expect(activation).toContain("and subscription_row.current_period_end is not null");
+    expect(activation).toContain("and payment_at > subscription_row.current_period_end");
     expect(activation).toContain("payment_after_non_renewal");
   });
 
@@ -931,14 +949,28 @@ describe("phase20 successful payment after non-renewal", () => {
     expect(activation.match(/cancel_at_period_end = case when renewed then false else cancel_at_period_end end/g)).toHaveLength(1);
   });
 
-  test("an unparseable payment timestamp cannot clear the flag", () => {
+  test("an unparseable payment timestamp cannot clear the flag or fail the charge", () => {
     const activation = phase20ActivationSection();
-    expect(activation).toContain("begin");
-    expect(activation).toContain("exception when others then");
-    expect(activation).toContain("payment_at := null;");
-    // A missing paid_at falls back to now(), which still has to beat the
-    // boundary; it is never treated as proof of resumption on its own.
-    expect(activation).toContain("payment_at := coalesce(payment_at, now());");
+    // A missing or unreadable paid_at used to fall back to now(), which beats a
+    // boundary that is already in the past and so cleared the flag on a guess.
+    // Only a parsed provider timestamp may prove the payment followed it.
+    expect(activation).toContain("renewed := payment_at is not null");
+    expect(activation).not.toContain("coalesce(payment_at, now())");
+    expect(activation).toContain("payment_timestamp_unverified");
+
+    // The cast used to sit inline in the transaction update, where a malformed
+    // paid_at raised and the whole verified charge was marked failed. It is
+    // parsed once, inside a handler, before it is written.
+    const handler = phase20Section(
+      "create or replace function public.process_paystack_event(",
+      "notify pgrst, 'reload schema';",
+    );
+    const parse = handler.indexOf("payment_at := nullif(p_payload #>> '{data,paid_at}', '')::timestamptz;");
+    const write = handler.indexOf("paid_at = coalesce(payment_at, now()),");
+    expect(parse).toBeGreaterThan(-1);
+    expect(handler).toContain("exception when others then");
+    expect(write).toBeGreaterThan(parse);
+    expect(handler).not.toContain("nullif(p_payload #>> '{data,paid_at}', '')::timestamptz, now())");
   });
 
   test("a delayed or replayed successful payment is a no-op, not a renewal", () => {
@@ -1022,17 +1054,42 @@ describe("phase20 refund reporting accuracy", () => {
 });
 
 describe("phase20 migration compatibility", () => {
-  test("exactly the two expected functions are replaced, with their grants", () => {
+  test("exactly the three expected functions are replaced, with their grants", () => {
     const replaced = [...supersededSql.matchAll(/create or replace function public\.(\w+)/g)].map((match) => match[1]).sort();
-    expect(replaced).toEqual(["admin_monetization_summary", "process_paystack_event"]);
+    expect(replaced).toEqual(["admin_monetization_summary", "admin_platform_overview", "process_paystack_event"]);
     expect(supersededSql).toContain("grant execute on function public.process_paystack_event(text, text, text, text, bigint, text, jsonb, text) to service_role;");
     expect(supersededSql).toContain("revoke all on function public.process_paystack_event(text, text, text, text, bigint, text, jsonb, text) from public, anon, authenticated;");
     expect(supersededSql).toContain("grant execute on function public.admin_monetization_summary(timestamptz, timestamptz) to authenticated;");
     expect(supersededSql).toContain("revoke all on function public.admin_monetization_summary(timestamptz, timestamptz) from public;");
+    expect(supersededSql).toContain("grant execute on function public.admin_platform_overview() to authenticated;");
+    expect(supersededSql).toContain("revoke all on function public.admin_platform_overview() from public;");
     expect(supersededSql).toContain("p_provider_plan_code text default null");
     expect(supersededSql).toContain("language plpgsql");
     expect(supersededSql).toContain("security definer");
     expect(supersededSql).toContain("set search_path = public");
+  });
+
+  test("the admin overview counts a partially refunded charge as a confirmed payment", () => {
+    const overview = phase20Section(
+      "create or replace function public.admin_platform_overview(",
+      "revoke all on function public.admin_platform_overview",
+    );
+    // Regression guard: confirmedPayments counted only 'succeeded', so a
+    // partially refunded charge disappeared from the count although it arrived.
+    expect(overview).toContain("'confirmedPayments', (select count(*) from public.payment_transactions where status in ('succeeded', 'partially_refunded')),");
+    expect(overview).not.toContain("where status = 'succeeded'),");
+    // Everything else is the phase 11 body, including its admin gate.
+    expect(overview).toContain("perform public.require_verification_admin();");
+    expect(overview).toContain("'paymentRecords', (select count(*) from public.payment_transactions),");
+    expect(overview).toContain("'recentActivity'");
+  });
+
+  test("legacy refunds are documented, never rewritten by this file", () => {
+    // A charge an earlier phase labelled 'refunded' after a partial reversal
+    // keeps that label; the migration must not silently restate history.
+    expect(supersededSql).toContain("Legacy refunds are NOT rewritten");
+    expect(supersededSql).toContain("having coalesce(sum(r.amount_cents) filter (where r.status = 'processed'), 0) < t.amount_cents;");
+    expect(supersededSql).not.toMatch(/update public\.payment_transactions\s+set status = 'partially_refunded'/);
   });
 
   test("entitlement is untouched and the migration writes no plan, price or code", () => {
